@@ -253,7 +253,7 @@
       "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35",
       "retiredInFavourOf": "0xBD6815831617F18F33CC8Bbc582D198A383Bce1f"
     },
-    "TimelockController": {
+    "TimelockControllerRetired20261124": {
       "address": "0x565F97182931915FEF6bD55E11eCB76681C73fC6",
       "deployTx": "0x1931bca5d8ceb57548196b13d3e635bce291ef6f52e6bbf525f58d98ec271473",
       "block": 61573115,
@@ -267,9 +267,12 @@
       "cancellers": [
         "0x5576bD37419dadAab305cca998E16BcD73318A35"
       ],
-      "admin": "0x0000000000000000000000000000000000000000"
+      "admin": "0x0000000000000000000000000000000000000000",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59"
     },
-    "TokenOverture": {
+    "TokenOvertureRetired20261124": {
       "address": "0x705201a78F3FF6d83B84eF17793bcABa89AD9a27",
       "deployTx": "0x7a36338df16a0444490d15691807aba50b59aaf2fb065f443a8174a3651ee06d",
       "block": 61573121,
@@ -279,9 +282,12 @@
       "symbol": "OVTR",
       "decimals": 18,
       "owner": "0x565F97182931915FEF6bD55E11eCB76681C73fC6",
-      "minter": "0xa9232A53CEBF50C7E7512f62C372e5315E4eBeA6"
+      "minter": "0xa9232A53CEBF50C7E7512f62C372e5315E4eBeA6",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0x44670b5AD73459AbE71A754CD8329A0f4EC52318"
     },
-    "RewardsDistributor": {
+    "RewardsDistributorRetired20261124": {
       "address": "0xa9232A53CEBF50C7E7512f62C372e5315E4eBeA6",
       "deployTx": "0x4e924e9f67287dae10903cbd7678d76d5b0d5736c02ac8c633058f8e6d470bc4",
       "block": 61573127,
@@ -307,9 +313,12 @@
           "conditional": false,
           "claimsEnabled": true
         }
-      ]
+      ],
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0xc91e4037b056696577e6e78e1bAaFd51fC270307"
     },
-    "LPEpochRegistry": {
+    "LPEpochRegistryRetired20261124": {
       "address": "0x30B1CA28db9b555F824a42a9BDD8Cfdaf9480398",
       "deployTx": "0x61bd06bdf0721e01d0e08d6e7bc336772e68f04bbfaad7397dedc6611d282ec4",
       "block": 61573134,
@@ -319,9 +328,12 @@
       "owner": "0x565F97182931915FEF6bD55E11eCB76681C73fC6",
       "operator": "0x5576bD37419dadAab305cca998E16BcD73318A35",
       "interval": 900,
-      "scheduleMargin": 1800
+      "scheduleMargin": 1800,
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0xAD69De05F5002515E4C08BA35f28C7B408f21c33"
     },
-    "LPStakingVault": {
+    "LPStakingVaultRetired20261124": {
       "address": "0x483f02dB7760FF8F1478B4aa91eb22Cc47736bC9",
       "deployTx": "0xb06f4530fc045b249f37662e990128fb0569ec48933798a1bbbf0694982dbe14",
       "block": 61573138,
@@ -339,9 +351,12 @@
       "guardian": "0x2b9818c80E82363f5Cf21aD5DEEf1948D5F9bBEA",
       "operator": "0x5576bD37419dadAab305cca998E16BcD73318A35",
       "zapper": "0xC2D065b49A09fa464eb237B7748E33a0AC4c4bbc",
-      "bonusEscrow": "0x9826fcc9D3d448dCE15246d39c446DeeD86E15e9"
+      "bonusEscrow": "0x9826fcc9D3d448dCE15246d39c446DeeD86E15e9",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0x47CbA12D9b59939078E227de238795d19Eaf2149"
     },
-    "LPZapper": {
+    "LPZapperRetired20261124": {
       "address": "0xC2D065b49A09fa464eb237B7748E33a0AC4c4bbc",
       "deployTx": "0x5fbde0a673f03d5f2489a62d55d527f3a0e8a2f21f5b4766b642c0b540c12cc5",
       "block": 61573145,
@@ -353,9 +368,12 @@
       "twapWindow": 300,
       "maxTwapDeviationTicks": 953,
       "owner": "0x565F97182931915FEF6bD55E11eCB76681C73fC6",
-      "operator": "0x5576bD37419dadAab305cca998E16BcD73318A35"
+      "operator": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0xF58F8a60246fe5e3cCD02462723Cc7AD18911dD2"
     },
-    "BonusEscrow": {
+    "BonusEscrowRetired20261124": {
       "address": "0x9826fcc9D3d448dCE15246d39c446DeeD86E15e9",
       "deployTx": "0x28ccda2e06599f64878807a42e98a1dcb3b91e1060b02b37d3fb7fdc7ebacb91",
       "block": 61573152,
@@ -364,9 +382,12 @@
       "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
       "vault": "0x483f02dB7760FF8F1478B4aa91eb22Cc47736bC9",
       "owner": "0x565F97182931915FEF6bD55E11eCB76681C73fC6",
-      "adapter": "0xF6a7b8aE9dC09A3e7b29251aE8CF50D749d312E3"
+      "adapter": "0xF6a7b8aE9dC09A3e7b29251aE8CF50D749d312E3",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0xf84a09A7191498107b4A5C239F6b2b877e282c53"
     },
-    "ApeBondPositionAdapter": {
+    "ApeBondPositionAdapterRetired20261124": {
       "address": "0xF6a7b8aE9dC09A3e7b29251aE8CF50D749d312E3",
       "deployTx": "0x16afbe8da5c6acec1521d7b245f1cd2ef560980610b913884989461f6f093411",
       "block": 61573155,
@@ -405,9 +426,12 @@
         }
       ],
       "owner": "0x565F97182931915FEF6bD55E11eCB76681C73fC6",
-      "pendingOwner": "0x0000000000000000000000000000000000000000"
+      "pendingOwner": "0x0000000000000000000000000000000000000000",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0x5229265121d6590B7f9e011Ebaf3E16B7903Ae96"
     },
-    "WeightedStakingPoolV3": {
+    "WeightedStakingPoolV3Retired20261124": {
       "address": "0x1C3b7E0DdDB41aBcf7C31bE1b2f9cd387b9e478e",
       "deployTx": "0x21280801acc8463602c38998789d577af859c3e6fd769f93dc9d8838284055c1",
       "block": 61573390,
@@ -417,9 +441,12 @@
       "activationEpoch": 1795534200,
       "endEpoch": 1803310200,
       "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
-      "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35"
+      "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0x4981af285dbEe4b6740E408d372B3Bb2D0249D4A"
     },
-    "V3BonusVault": {
+    "V3BonusVaultRetired20261124": {
       "address": "0xD078F45c222454f0a25Dc3A2aa578b95f4DDA21D",
       "deployTx": "0x155c2585d9fee08166933ab32fec10c3fa6e893fad7e12c158f2939a3b559ed5",
       "block": 61573395,
@@ -428,9 +455,12 @@
       "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
       "pool": "0x1C3b7E0DdDB41aBcf7C31bE1b2f9cd387b9e478e",
       "vault": "0x483f02dB7760FF8F1478B4aa91eb22Cc47736bC9",
-      "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35"
+      "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0x3137aa73437Db1b7c45418278F0D99db1bA4181d"
     },
-    "StakingMigrator": {
+    "StakingMigratorRetired20261124": {
       "address": "0x925C996aBD6a0264f0f5e594bcC7C4b227Aa50c9",
       "deployTx": "0x333cf48bf3cd5cb25256b98ce85239df5b2c2dd349b25cd161148545345c3ea6",
       "block": 61573402,
@@ -445,9 +475,12 @@
       "twapWindow": 300,
       "maxTwapDeviationTicks": 953,
       "valuationWindow": 1800,
-      "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35"
+      "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0xc43df2066E668E6eB3ec52D52baA975e37633813"
     },
-    "TransitionReceiver": {
+    "TransitionReceiverRetired20261124": {
       "address": "0xBD6815831617F18F33CC8Bbc582D198A383Bce1f",
       "deployTx": "0xc5b15e118be84b37339f43e31cc79d8f82897e939815e5bd5e2c3bceea0efea8",
       "block": 61573404,
@@ -456,7 +489,215 @@
       "migrator": "0x925C996aBD6a0264f0f5e594bcC7C4b227Aa50c9",
       "deliverer": "0xFe7437EF027299e4d458628DE94F1C6aFA91536A",
       "holderInitCodeHash": "0xc9fdfcb43183a49244ffe584d9e69edfb144922f0930ecd33fd099814b33579b",
-      "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35"
+      "owner": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0x974531515EC8715D0F54c8E37Eb67b164589eB60"
+    },
+    "TimelockController": {
+      "address": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
+      "deployTx": "0x156bb6f0cdb872c1198e5b31285998f127927d5e7a5a078297b7f74fb3e758bb",
+      "block": 61908898,
+      "minDelay": 300,
+      "proposers": [
+        "0x5576bD37419dadAab305cca998E16BcD73318A35"
+      ],
+      "executors": [
+        "0x5576bD37419dadAab305cca998E16BcD73318A35"
+      ],
+      "cancellers": [
+        "0x5576bD37419dadAab305cca998E16BcD73318A35"
+      ],
+      "admin": "0x0000000000000000000000000000000000000000"
+    },
+    "TokenOverture": {
+      "address": "0x44670b5AD73459AbE71A754CD8329A0f4EC52318",
+      "deployTx": "0x20dc75fee5db9adaf0d122a952119b1ea701a42a7d3aee7c5be76559927cebb8",
+      "block": 61908902,
+      "implementation": "0xA3A78dF09f324ddDCC33d90f3717D61493163643",
+      "implementationTx": "0x3980623419b0dc2031eaffc44e6d9cf6015b34e5799fd204aa0af190094466f4",
+      "name": "Overture",
+      "symbol": "OVTR",
+      "decimals": 18,
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
+      "minter": "0xc91e4037b056696577e6e78e1bAaFd51fC270307"
+    },
+    "RewardsDistributor": {
+      "address": "0xc91e4037b056696577e6e78e1bAaFd51fC270307",
+      "deployTx": "0x905e1d3260ff5e290ff28d0b835a27d5e6238d6a52d82402c8c7a0452b670741",
+      "block": 61908909,
+      "implementation": "0x8FF27C9549a5d0D51b9d2832b9E5b465a941BA90",
+      "implementationTx": "0x116027446770ad14e1ac04e14e2cadb915689c0725c9192e3e468ce332d736be",
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
+      "guardian": "0x2b9818c80E82363f5Cf21aD5DEEf1948D5F9bBEA",
+      "operator": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "asset": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "rewardTokens": [
+        {
+          "address": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+          "symbol": "ASSET",
+          "decimals": 18,
+          "conditional": true,
+          "claimsEnabled": false
+        },
+        {
+          "address": "0x44670b5AD73459AbE71A754CD8329A0f4EC52318",
+          "symbol": "OVTR",
+          "decimals": 18,
+          "conditional": false,
+          "claimsEnabled": true
+        }
+      ]
+    },
+    "LPEpochRegistry": {
+      "address": "0xAD69De05F5002515E4C08BA35f28C7B408f21c33",
+      "deployTx": "0x19b6161901baddf6d8d81115b3a1b3ab90a2f667483a7b5e59ef90efa5637dfa",
+      "block": 61908915,
+      "implementation": "0x64F2C852401a45AbdE49c6AabcafE175DA24Fd95",
+      "implementationTx": "0xda9ee3559ae023fe6d425eedc6d41c18f4c2d93ce25262f893adc56605051cee",
+      "distributor": "0xc91e4037b056696577e6e78e1bAaFd51fC270307",
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
+      "operator": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "interval": 900,
+      "scheduleMargin": 1800
+    },
+    "LPStakingVault": {
+      "address": "0x47CbA12D9b59939078E227de238795d19Eaf2149",
+      "deployTx": "0x58a47836384a6986cf73c273c637e840e6e3bb61d66fb0f4b1db2b960bff1f3a",
+      "block": 61908923,
+      "implementation": "0xd0E45530a407F8295856F31C15DBefc318B3B260",
+      "implementationTx": "0xd36d5b3ffde9216a5ca3209cebd73f010d45ae037303b5cb485c50fe5f5ab2c3",
+      "pool": "0x916Bd544c2ad693A907B933Db46e40031De69Bfa",
+      "token0": "0x5425890298aed601595a70AB815c96711a31Bc65",
+      "token1": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "fee": 3000,
+      "twapWindow": 300,
+      "maxTwapDeviationTicks": 953,
+      "bonusHookGas": 400000,
+      "bonusListenerGas": 1000000,
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
+      "guardian": "0x2b9818c80E82363f5Cf21aD5DEEf1948D5F9bBEA",
+      "operator": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "zapper": "0xF58F8a60246fe5e3cCD02462723Cc7AD18911dD2",
+      "bonusEscrow": "0xf84a09A7191498107b4A5C239F6b2b877e282c53"
+    },
+    "LPZapper": {
+      "address": "0xF58F8a60246fe5e3cCD02462723Cc7AD18911dD2",
+      "deployTx": "0x148a74ea1783f85e08b146a2890a12264c6841f22d1d28988e7f96601f7c13cf",
+      "block": 61908927,
+      "implementation": "0xC64d4Ed42D36b47a7FFc886B03a787B845dbF71d",
+      "implementationTx": "0x2f906de38bdb76ebecb932340a71b56109869289e32cea1265092e2083fa1053",
+      "vault": "0x47CbA12D9b59939078E227de238795d19Eaf2149",
+      "usdc": "0x5425890298aed601595a70AB815c96711a31Bc65",
+      "asset": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "twapWindow": 300,
+      "maxTwapDeviationTicks": 953,
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
+      "operator": "0x5576bD37419dadAab305cca998E16BcD73318A35"
+    },
+    "BonusEscrow": {
+      "address": "0xf84a09A7191498107b4A5C239F6b2b877e282c53",
+      "deployTx": "0xbb4f3efd2a68bfea95fc80c0f3bcb6261280bb7206445e3e025605b75d4d91f6",
+      "block": 61908932,
+      "implementation": "0x5a57b59889525aDEFEAFeCD9aC5d9d8C70Aa2F2C",
+      "implementationTx": "0xd0079a88315674b11784d86ba8c8957d9907df1b76e4dcc0522675e330d53f32",
+      "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "vault": "0x47CbA12D9b59939078E227de238795d19Eaf2149",
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
+      "adapter": "0x5229265121d6590B7f9e011Ebaf3E16B7903Ae96"
+    },
+    "ApeBondPositionAdapter": {
+      "address": "0x5229265121d6590B7f9e011Ebaf3E16B7903Ae96",
+      "deployTx": "0x8088b46849e63958732524247077d3a7e5525820e9c135e9e972c1c3dad57137",
+      "block": 61908934,
+      "vault": "0x47CbA12D9b59939078E227de238795d19Eaf2149",
+      "escrow": "0xf84a09A7191498107b4A5C239F6b2b877e282c53",
+      "positionManager": "0xD7144710B6152526FB33699B166B5917a73f67FE",
+      "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "token0": "0x5425890298aed601595a70AB815c96711a31Bc65",
+      "token1": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "fee": 3000,
+      "tickSpacing": 60,
+      "minCliffSeconds": "300",
+      "valuationWindow": 1800,
+      "guardian": "0x2b9818c80E82363f5Cf21aD5DEEf1948D5F9bBEA",
+      "soulZapCallers": [
+        "0x567f9107D6e7d3E1925f4a048dCd6da7E5dE3175",
+        "0xD18469Ef8E5630263dC36AAe7CE502700cBa06d4"
+      ],
+      "campaigns": [
+        {
+          "id": "0x9af97d342078fdd0b86846428df53919de5f74534659ec4e944b6d39a709aecc",
+          "label": "apebond-fuji-1",
+          "enabled": true,
+          "downTicks": 6932,
+          "upTicks": 6932,
+          "toleranceTicks": 500,
+          "downPct": "50.00",
+          "upPct": "100.00",
+          "bonusCliffSeconds": "300",
+          "bonusBps": 1000,
+          "minBonusAmount": "1000000000000000000",
+          "callers": [
+            "0x567f9107D6e7d3E1925f4a048dCd6da7E5dE3175",
+            "0xD18469Ef8E5630263dC36AAe7CE502700cBa06d4"
+          ]
+        }
+      ],
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
+      "pendingOwner": "0x0000000000000000000000000000000000000000"
+    },
+    "WeightedStakingPoolV3": {
+      "address": "0x4981af285dbEe4b6740E408d372B3Bb2D0249D4A",
+      "deployTx": "0x63c0f981b6b5238f1e8eae5590a1106c87ed94ace124154996ad2a311a37cd7c",
+      "block": 61909172,
+      "implementation": "0xa5F91ffF1706a80312D2014f2C04a694002C0505",
+      "implementationTx": "0x7690a1d7d5512998d80f6170c67e1081302789000bc1d6b82616512ed68ba59e",
+      "stakingToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "activationEpoch": 1796133600,
+      "endEpoch": 1803909600,
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59"
+    },
+    "V3BonusVault": {
+      "address": "0x3137aa73437Db1b7c45418278F0D99db1bA4181d",
+      "deployTx": "0x1a47f62790d51e11d25a0cfd7519d91f880b6fd48bd03b81ab84c665d4ba9bec",
+      "block": 61909179,
+      "implementation": "0xdeB2C61d02362586c590BB858a30DA60090B9D97",
+      "implementationTx": "0x8dbf805286fdde5644488b2a2e073c2f42440a93d9fa36cb650824e84b76f9f4",
+      "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "pool": "0x4981af285dbEe4b6740E408d372B3Bb2D0249D4A",
+      "vault": "0x47CbA12D9b59939078E227de238795d19Eaf2149",
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59"
+    },
+    "StakingMigrator": {
+      "address": "0xc43df2066E668E6eB3ec52D52baA975e37633813",
+      "deployTx": "0xdbe6b955f9de0545a9458deec9c87629ba2aab804c71e8a7149cf4a1a1784572",
+      "block": 61909186,
+      "implementation": "0x4a0E6fb562619c0Eb383570a894C5a14c910B6D0",
+      "implementationTx": "0xd1de6fd01997f0b47dd5626acf02a6ebc5a0beb883e7efd78b487fa5ce9831c6",
+      "lpVault": "0x47CbA12D9b59939078E227de238795d19Eaf2149",
+      "usdc": "0x5425890298aed601595a70AB815c96711a31Bc65",
+      "asset": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "stakingPool": "0x4981af285dbEe4b6740E408d372B3Bb2D0249D4A",
+      "bonusVault": "0x3137aa73437Db1b7c45418278F0D99db1bA4181d",
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "twapWindow": 300,
+      "maxTwapDeviationTicks": 953,
+      "valuationWindow": 1800,
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59"
+    },
+    "TransitionReceiver": {
+      "address": "0x974531515EC8715D0F54c8E37Eb67b164589eB60",
+      "deployTx": "0x956ecb32644f397a97a6efc42f68d6cefbf5430b8b54016790c422c78a9dd23c",
+      "block": 61909193,
+      "implementation": "0xe7ecA702eaE208b7BaB3372D799e14EbF30947B9",
+      "implementationTx": "0x2d4874b9e975f9bbd75a0e9bac4e823936ea7584d6f72bfda7c6b366d9247814",
+      "migrator": "0xc43df2066E668E6eB3ec52D52baA975e37633813",
+      "deliverer": "0xFe7437EF027299e4d458628DE94F1C6aFA91536A",
+      "holderInitCodeHash": "0xc9fdfcb43183a49244ffe584d9e69edfb144922f0930ecd33fd099814b33579b",
+      "owner": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59"
     }
   },
   "11155111": {
@@ -689,16 +930,6 @@
       ],
       "admin": "0x0000000000000000000000000000000000000000",
       "retiredInFavourOf": "0xf2F678AC5260BB297682D54DcD945BCB78901E20"
-    },
-    "WeightedStakingPoolTest": {
-      "address": "0x335825002054431a7237e4b11fc84c8cb72F1407",
-      "deployTx": "0xd1b1c541c68520409d3e5968c8c739818326fb19c9ad1c2349435e2385f614b7",
-      "block": 12203168,
-      "stakingToken": "0x0A5BCe3bc08608C9B4A4d88bA216fe203DA74861",
-      "rewardToken": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
-      "activationEpoch": 1795530492,
-      "endEpoch": 1795534092,
-      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35"
     },
     "WeightedStakingPoolTestRetired": {
       "address": "0x480dF5e7962dCcE029c810313f4a5c66c5555C49",
@@ -934,13 +1165,6 @@
       "opened": true,
       "requireSignature": true
     },
-    "StakingPool": {
-      "address": "0x5AA543Cfeb1E1999973c1439589d4065F00EB29E",
-      "deployTx": "0x3be16322fbec84d717344ac50f469c8664ad5359f7ac9d4e168aca44d7772349",
-      "block": 12202874,
-      "activationEpoch": 1795526863,
-      "endEpoch": 1795530463
-    },
     "StakingPoolRetired": {
       "address": "0xb5b68Be5492358ccAeCcd1Ca178282Ea727c0cAe",
       "deployTx": "0x97a5d80053374267cc1ba0986fd227453cc51679db454f41839cb004968ef50d",
@@ -958,6 +1182,56 @@
       "accessSigner": "0x5576bD37419dadAab305cca998E16BcD73318A35",
       "closeAt": 1803204300,
       "retiredInFavourOf": "0x960A08C00295480e7B00025c2Cfa6F228fd3D943"
+    },
+    "StakingPoolRetired20261124": {
+      "address": "0x5AA543Cfeb1E1999973c1439589d4065F00EB29E",
+      "deployTx": "0x3be16322fbec84d717344ac50f469c8664ad5359f7ac9d4e168aca44d7772349",
+      "block": 12202874,
+      "activationEpoch": 1795526863,
+      "endEpoch": 1795530463,
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0xe89F1b119276C1820B76CA580F0A23b43Cf5154a"
+    },
+    "WeightedStakingPoolTestRetired20261124": {
+      "address": "0x335825002054431a7237e4b11fc84c8cb72F1407",
+      "deployTx": "0xd1b1c541c68520409d3e5968c8c739818326fb19c9ad1c2349435e2385f614b7",
+      "block": 12203168,
+      "stakingToken": "0x0A5BCe3bc08608C9B4A4d88bA216fe203DA74861",
+      "rewardToken": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+      "activationEpoch": 1795530492,
+      "endEpoch": 1795534092,
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "retiredOn": "2026-12-01",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-01",
+      "retiredInFavourOf": "0x70D4BB35BE3CAE8eCcCBA9C9CB955A02d6f2F6C1"
+    },
+    "StakingPoolRetiredWrongTime20261201": {
+      "address": "0xC0BBA9C8656F07D7215F73cC881F04E3d3eDD8C4",
+      "deployTx": "0x9e03c05676b6aab12e6a8cbfb46b2488a6326e475b27eac4a3c6861c01b04d2a",
+      "block": 12249944,
+      "activationEpoch": 1796130000,
+      "endEpoch": 1796133600,
+      "retiredOn": "2026-12-01",
+      "retiredReason": "wrong time, unused (deployed with the 15:00 Sofia times before the owner moved the start to 14:00)",
+      "retiredInFavourOf": "0xe89F1b119276C1820B76CA580F0A23b43Cf5154a"
+    },
+    "StakingPool": {
+      "address": "0xe89F1b119276C1820B76CA580F0A23b43Cf5154a",
+      "deployTx": "0x142b5003ed700a5840e89c51192045d85b2f6c79c5ce2dd792e2d898827321d0",
+      "block": 12249948,
+      "activationEpoch": 1796126400,
+      "endEpoch": 1796130000
+    },
+    "WeightedStakingPoolTest": {
+      "address": "0x70D4BB35BE3CAE8eCcCBA9C9CB955A02d6f2F6C1",
+      "deployTx": "0xa3830bd112c994604578b03811b4f0abbdd1d602e598c3be20631d6fdcecb0f2",
+      "block": 12249963,
+      "stakingToken": "0x0A5BCe3bc08608C9B4A4d88bA216fe203DA74861",
+      "rewardToken": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+      "activationEpoch": 1796130000,
+      "endEpoch": 1796133600,
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35"
     }
   }
 }
