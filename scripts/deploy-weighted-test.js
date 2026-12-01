@@ -15,6 +15,9 @@ const pools = require("./lib/pools");
 //   REWARD_TOKEN         USDC (tUSDC on Sepolia); default: the LPZapper entry's `usdc`
 //   WEIGHT_SIGNER        the weight-voucher signer (a backend key); default: the deployer
 //   SW2_TEST_START_DELAY seconds from now to activationEpoch, default 0 (activation now)
+//   SW2_TEST_ACTIVATION_EPOCH  activationEpoch as an absolute unix time, for a window scheduled
+//                        ahead to the second; refused together with SW2_TEST_START_DELAY and when
+//                        it is not after the chain time
 //   SW2_TEST_DURATION    seconds from activationEpoch to endEpoch, default 3600 (one hour)
 //   SW2_TEST_REWARD      whole USDC to fund with `addRewards` after the deploy; default 0 (none)
 //
@@ -43,7 +46,16 @@ async function main() {
   const deployer = await pools.getSigner();
   const weightSigner = process.env.WEIGHT_SIGNER || deployer.address;
   const now = BigInt((await hre.ethers.provider.getBlock("latest")).timestamp);
-  const activationEpoch = now + readWhole("SW2_TEST_START_DELAY", 0n);
+  const isSet = (name) => process.env[name] !== undefined && process.env[name] !== "";
+  if (isSet("SW2_TEST_ACTIVATION_EPOCH") && isSet("SW2_TEST_START_DELAY")) {
+    throw new Error("Set SW2_TEST_ACTIVATION_EPOCH or SW2_TEST_START_DELAY, not both");
+  }
+  const activationEpoch = isSet("SW2_TEST_ACTIVATION_EPOCH")
+    ? readWhole("SW2_TEST_ACTIVATION_EPOCH")
+    : now + readWhole("SW2_TEST_START_DELAY", 0n);
+  if (activationEpoch <= now && isSet("SW2_TEST_ACTIVATION_EPOCH")) {
+    throw new Error(`SW2_TEST_ACTIVATION_EPOCH ${activationEpoch} is not after the chain time ${now}`);
+  }
   const endEpoch = activationEpoch + readWhole("SW2_TEST_DURATION", 3600n);
   const rewardWhole = readWhole("SW2_TEST_REWARD", 0n);
   if (endEpoch <= activationEpoch) throw new Error("SW2_TEST_DURATION must be above zero");

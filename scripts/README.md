@@ -1140,6 +1140,8 @@ SW2_TEST_REWARD=1000 WEIGHT_SIGNER=0xBackendKey \
 ```
 
 `SW2_TEST_START_DELAY` (default 0) and `SW2_TEST_DURATION` (default 3600) move the window;
+`SW2_TEST_ACTIVATION_EPOCH` gives the activation as an absolute unix time instead of a delay (not
+both; refused unless it is after the chain time);
 `STAKING_TOKEN` / `REWARD_TOKEN` default to the `LPZapper` entry's tokens. It refuses mainnet and
 records the pool as `WeightedStakingPoolTest`.
 
