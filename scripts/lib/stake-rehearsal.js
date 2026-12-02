@@ -7,7 +7,7 @@ const pools = require("./pools");
 //
 //   V3R_STAKING   the target staking contract. Turns `fund` and `sw2-stake` into their targeted form;
 //                 required by `v1-stake`
-//   V3R_WHO       the wallets, comma-separated (A, B, C, D as in the wallets file). Defaults: fund B,C;
+//   V3R_WHO       the wallets, comma-separated (A, B, C, D, E as in the wallets file). Defaults: fund B,C;
 //                 sw2-stake A,B,C; v1-stake has no default. `fund` refuses A (A is the sender)
 //   V3R_AMOUNT    whole tokens of the staking token (its own decimals), default 10000
 //   V3R_DRY_RUN   1 | yes | true: print every transaction that would be sent (who, to which contract,
