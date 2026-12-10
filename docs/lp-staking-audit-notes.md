@@ -1436,8 +1436,8 @@ document is unchanged; the rebalance logic and every valuation of the vault are 
 
 | File | What it is |
 |---|---|
-| `contracts/staking-v3/WeightedStakingPoolV3.sol` | The v3 pool, a SEPARATE MINIMAL contract (decision of 2026-11-10, below), UUPS, one ERC-7201 namespace (`real.staking.storage.WeightedStakingPoolV3`): it holds each wallet's $ASSET principal for the window and pays it back. A direct `stake(amount, deadline, signature)` behind the backend's EIP-712 `StakeVoucher(address user,uint256 nonce,uint256 deadline)` (domain `WeightedStakingPool` / `1`), `stakeFor(user, amount)` callable only by `migrator`, `withdraw(amount)` before the end (principal in full, FAIL-CLOSED `bonusVault.onEarlyExit(user)` after the state changes, before the transfer), `unstake()` / `emergencyUnstake()` after the end. No weight, no USDC reward, no penalty. Since 2026-11-12 a direct `stake` reserves the new-stake bonus in the bonus vault (`reserveStake`, route 4, fail closed; see below). Ownership two-step, `renounceOwnership` reverts |
-| `contracts/staking-v3/V3BonusVault.sol` | The transition bonus book, namespace `real.staking.storage.V3BonusVault`: one v3 reservation per user (written by the migrator's `reserve` and, since 2026-11-12, by the pool's `reserveStake`) and one LP reservation per tokenId with `BonusEscrow`'s semantics (moved and scaled down only on `onRebalance`, forfeited on `onUnstake` before the unlock, untouchable after). `onEarlyExit` (a v3 `withdraw` before the end) forfeits the whole v3 reservation AND, since 2026-11-12, every active LP reservation of the same user; an LP `onUnstake` before the unlock forfeits only that LP reservation. Reserve now, fund later; three claims (`claim()` everything unlocked, `claimV3()` the v3 part, `claimLp(tokenId)` one LP part, 2026-11-12), each all or nothing for its call, `InsufficientFunds(requested, available)` when short; `recoverSurplus(to, amount)` above `totalReserved` only |
+| `contracts/staking-v3/WeightedStakingPoolV3.sol` | SINCE 2026-12-10 the pool of Road to Mainnet Staking: the USDC reward by weight (rate = principal + loyalty bonus, x seconds), the early-withdrawal penalty and the weight forfeiture are back, without the signed multiplier; see "Road to Mainnet Staking" at the end of this item. Before that: the v3 pool, a SEPARATE MINIMAL contract (decision of 2026-11-10, below), UUPS, one ERC-7201 namespace (`real.staking.storage.WeightedStakingPoolV3`): it holds each wallet's $ASSET principal for the window and pays it back. A direct `stake(amount, deadline, signature)` behind the backend's EIP-712 `StakeVoucher(address user,uint256 nonce,uint256 deadline)` (domain `WeightedStakingPool` / `1`), `stakeFor(user, amount)` callable only by `migrator`, `withdraw(amount)` before the end (principal in full, FAIL-CLOSED `bonusVault.onEarlyExit(user)` after the state changes, before the transfer), `unstake()` / `emergencyUnstake()` after the end. No weight, no USDC reward, no penalty. Since 2026-11-12 a direct `stake` reserves the new-stake bonus in the bonus vault (`reserveStake`, route 4, fail closed; see below). Ownership two-step, `renounceOwnership` reverts |
+| `contracts/staking-v3/V3BonusVault.sol` | The transition bonus book, namespace `real.staking.storage.V3BonusVault`: one v3 reservation per user (written by the migrator's `reserve` and, since 2026-11-12, by the pool's `reserveStake`) and one LP reservation per tokenId with `BonusEscrow`'s semantics (moved and scaled down only on `onRebalance`, forfeited on `onUnstake` before the unlock, untouchable after). `onEarlyExit` (a v3 `withdraw` before the end) forfeits the whole v3 reservation (from 2026-11-12 to 2026-12-10 also every active LP reservation of the same user; since 2026-12-10 no LP reservation); since 2026-12-10 `reserve` also credits the pool (`creditBonus`); an LP `onUnstake` before the unlock forfeits only that LP reservation. Reserve now, fund later; three claims (`claim()` everything unlocked, `claimV3()` the v3 part, `claimLp(tokenId)` one LP part, 2026-11-12), each all or nothing for its call, `InsufficientFunds(requested, available)` when short; `recoverSurplus(to, amount)` above `totalReserved` only |
 | `contracts/staking-v3/StakingMigrator.sol` | The one-call transition after the staker's own sw2 `unstake()`: `compound` (USDC swapped through SwapRouter02 under its own `TwapGuard`, 300 s / 953 ticks), `moveToLp` (one position on spot ± 6,932 ticks rounded outward, the adapter's `_campaignRange` math, staked through `vault.stakeFor`; the USDC leg valued at the 1,800 s mean tick, `OracleHistory`), `claimRestake`. Each checks an EIP-712 `TransitionVoucher` (domain `StakingMigrator` / `1`) and spends its per-user nonce before any token moves. Routes 1 and 2 behind `pauseCompound` (vault guardian or operator) / `unpauseCompound` (operator), born paused; route 3 never paused. Namespace `real.staking.storage.StakingMigrator` |
 | `contracts/staking-v3/interfaces/IStakingV3.sol` | The three cross-contract interfaces |
 
@@ -1617,7 +1617,8 @@ reservations, I7 a wrong `claimLp` reverts and changes nothing, I8 a direct stak
 rebalance scaling, early-exit forfeiture, claims before and after funding).
 
 **Leaving v3 early forfeits both parts; one claim per part (business decision of the owner,
-2026-11-12).** `V3BonusVault.onEarlyExit(user)`, which the pool calls fail closed inside every
+2026-11-12; the LP half REPLACED on 2026-12-10, see "Road to Mainnet Staking" below: an early
+withdrawal from the pool now forfeits the v3 reservation only).** `V3BonusVault.onEarlyExit(user)`, which the pool calls fail closed inside every
 `withdraw` before `endEpoch` (partial or full), forfeits the user's whole v3 reservation as before
 AND every LP reservation of the user that is still ACTIVE (recorded, not claimed, not forfeited,
 before its unlock), each through the existing `_forfeitLp` (`LpBonusForfeited`, both totals
@@ -1817,6 +1818,74 @@ batch on stack #6: `WeightedStakingPoolV3.upgradeToAndCall(newImpl, 0x)` and
 `StakingMigrator.upgradeToAndCall(newImpl, 0x)`, no reinitializer (scripts/README.md, "Upgrade
 of the stack #6 v3 pool and migrator").
 Live on stack #6 since block 12105028 (2026-11-10 15:48 Sofia, 13:48 UTC), built from bd31c48. The two Low fixes live on stack #6 since block 12105079 (2026-11-10 15:58 Sofia, 13:58 UTC), implementation `0x6180487Bb4C0F7fCD63Fca79A45BBa27C0301A72`.
+
+### Road to Mainnet Staking: the correction of 2026-12-10
+
+The campaign is named "Road to Mainnet Staking" for people (the code keeps "V3"). The business
+owners asked for the mechanism of the earlier campaign back: a USDC reward pool split by weight and
+time, and a penalty for leaving early. NO multiplier and no signed weight came back.
+
+- **Rate and weight.** A wallet's rate is `amount + bonus`: the principal plus the loyalty bonus of
+  the stake. Weight = rate x seconds inside `[activationEpoch, endEpoch]` (`_effectiveTime`
+  clamps), with a checkpoint (`_updateGlobal(); _updateUser(user)`) before every change.
+  `totalWeightedStaked` is the sum of the rates. The bonus $ASSET itself stays in the bonus vault.
+- **Where the bonus enters the rate.** A direct `stake` adds its own 5 % (before `bonusCutoff`) and
+  then calls `reserveStake` (no callback). A route bonus: `V3BonusVault.reserve` (migrator only)
+  calls `pool.creditBonus(user, amount)`, which only the linked bonus vault may call
+  (`NotBonusVault`). The LP part (`reserveLp`) is never credited. Invariant P2: before a wallet
+  leaves after the end, its pool bonus equals its locked v3 reservation in the vault.
+- **The burn day.** `StakingMigratorDeliveries._useDelivery` calls `pool.recordBurnTime(holder,
+  v.burnTime)` (migrator only) after its checks (burn time not zero, not in the future). The pool
+  keeps it in TRANSIENT storage (EIP-1153), keyed by holder, for this transaction only; `stakeFor`
+  and `creditBonus` then add `delta x (min(now, endEpoch) - max(burnTime, activationEpoch))` when
+  positive to the wallet and to the total (`WeightBackdated`). A direct `stake` never reads it. The
+  burn time is signed by the backend (delivery voucher) and bounded by `block.timestamp`, so the
+  backdating is at most the time since the activation.
+- **Leaving early.** From the activation on: a penalty on the withdrawn $ASSET,
+  `amount x (4,500 x remaining + 500 x duration) / (duration x 10,000)` (50 % falling to 5 %),
+  sent to `penaltyReceiver` (initializer argument, appended storage); the forfeited weight is
+  `ceil(accumulatedWeight x (amount + bonus) / (amount + bonus of the wallet))`, capped at the
+  accumulated weight, added to `totalForfeitedWeight`. Always: the wallet's bonus becomes 0 and
+  `onEarlyExit` (fail closed) forfeits the locked v3 reservation. `onEarlyExit` LOST its loop over
+  `lpTokens[user]`: an LP reservation is forfeited only by its own LP unstake before the unlock.
+- **After the end.** `unstake()` pays the principal and `mulDiv(totalRewards, userWeight,
+  totalEffectiveWeight)` (rounded down) and needs `totalRewards > 0`. The denominator does not move
+  after the end (the clock is clamped and an unstake does not forfeit), so the paid rewards never
+  exceed `totalRewards` (invariant P3); rounding leaves at most one unit per wallet.
+  `emergencyUnstake()` pays the principal only and forfeits nothing: its share stays unpaid and
+  `recoverExcessRewards()` (owner, after the end) returns it. `recoverERC20` now refuses the reward
+  token.
+- **Funding.** `addRewards(amount)` (owner = timelock) pulls from its caller: the timelock holds the
+  USDC and approves the pool in the same batch (`scripts/v3-add-rewards-batch.js`;
+  `lp-timelock.js` gained the owner-tier entries `addRewards`, `recoverExcessRewards` and the reward
+  token's `approve`).
+- **Storage.** The reward and weight fields of the stack #6 layout are written again under their old
+  names. `StakeInfo.weight` HOLDS THE BONUS: the brief asked for a rename with
+  `@custom:oz-renamed-from weight`, but the upgrades validator (upgrades-core) does not read that
+  annotation on a member of a struct inside a mapping, so a renamed member fails the layout check
+  against the recorded Fuji layout; the old name is kept and the views call it `bonus`.
+  `penaltyReceiver` is appended at the end of the namespace. The accounting is correct only on a
+  proxy that held no stake when this code was installed: the campaign is deployed on FRESH
+  proxies. A proxy upgraded with stakes would not have them in `totalWeightedStaked`, would have no
+  reward token and no penalty receiver (a minimal-pool proxy) or values in the db26a15 multiplier
+  units (stack #6).
+- **Upgrade order.** The pool, the bonus vault and the migrator's delivery module go together: a
+  new vault on an old pool reverts every route reservation (no `creditBonus`), a new pool on an old
+  vault leaves route bonuses out of the rate, a new module on an old pool reverts every delivery (no
+  `recordBurnTime`). `StakingMigrator.sol`, `StakingMigratorBase.sol` and `TransitionReceiver.sol`
+  did not change; the migrator's runtime is still 24,256 bytes, its creation code (with the module)
+  grew to 44,192 bytes.
+- **Tests.** `WeightedStakingPoolV3.t.sol` (the two worked examples of the brief as exact tests,
+  the penalty curve, the forfeiture rounding, the burn day, `creditBonus` access),
+  `V3BonusVault.t.sol` (`reserve` credits the pool, fail closed; `onEarlyExit` touches no LP
+  record), `VaultBonusListener.t.sol`, `MigratorDelivery.t.sol` (`test_BurnDay_*`),
+  `fuzz/StakingV3Fuzz.t.sol` (the penalty line, the forfeiture), `invariant/V3BonusVaultInvariants`
+  (I6 now: an early exit touches no LP record; I9 with the penalty),
+  `invariant/WeightedStakingPoolV3Invariants.t.sol` (P1 the rates sum to `totalWeightedStaked`, P2
+  the pool bonus is the locked reservation, P3 paid rewards never exceed `totalRewards`, P4 the
+  weights sum to the effective total, P5 the pool holds exactly `totalStaked`),
+  `test/lp-staking/StakingV3UpgradeLayout.test.js` (the pool and the vault against every recorded
+  layout), `fork/TransitionUpgradeFork.t.sol` and the Sepolia fork suite.
 
 ## 20. Glamsterdam: fixed hook stipends (found and fixed 2026-11-09)
 

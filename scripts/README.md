@@ -793,6 +793,12 @@ The stack: vault proxy `0x6Ed8b565A61807591616e42263D91eBfA67Ddd56`, distributor
 
 ## Staking v3
 
+**Road to Mainnet Staking (the correction of 2026-12-10).** The staking v3 campaign is named "Road
+to Mainnet Staking" for people (the contract and file names keep "V3"). Its pool pays a USDC reward
+pool again, split after the end by weight, and charges a penalty for leaving early, like the earlier
+campaign, WITHOUT the signed multiplier. See "The reward, the weight and the penalty" below; the
+early exit no longer touches an LP reservation.
+
 The staking v3 campaign (decisions of Brandon and Vladimir, 2026-11-09) moves stakers from the
 closed $ASSET staking window sw2 (`WeightedStakingPool` v2, mainnet
 `0xE570E438C1278A15305dE03f67E095fAcbF35A86`, immutable) into a new pool. The staker first calls
@@ -856,16 +862,13 @@ Events, so an indexer can date each part: `V3BonusClaimed(user, amount)` for the
 ONCE per call with the call's total (as before). A `claim()` that pays the v3 part and one LP record
 therefore emits three events, in that order.
 
-**Leaving v3 early (rule of 2026-11-12).** A `withdraw` from v3 before the end, of any amount
-(partial or full), calls `onEarlyExit(user)` (fail closed) and forfeits BOTH parts of the caller:
-the WHOLE v3 reservation (`BonusForfeited(user, amount)`) AND every LP reservation of the caller that
-is still active, i.e. recorded, not claimed, not forfeited and before its unlock
-(`LpBonusForfeited(tokenId, user, amount)` each). The LP position itself stays staked in the LP
-vault; its record stays forfeited: a later `unstake` or `rebalance` of it, and `reconcileLp`, change
-nothing, and it never pays. The reverse does not hold: an LP `unstake` before the unlock forfeits
-only that LP reservation, and the v3 reservation still pays at the end. The `withdraw` returns the
-principal in full: v3 has no principal penalty and pays nothing to a penalty receiver (decision of
-2026-11-10). The LP
+**Leaving v3 early (decision of 2026-12-10, replacing the rule of 2026-11-12).** A `withdraw` from
+v3 before the end, of any amount (partial or full), calls `onEarlyExit(user)` (fail closed), which
+forfeits ONLY the bonus of the stake: the WHOLE v3 reservation of the caller while it is still
+locked (`BonusForfeited(user, amount)`). The LP reservations of the caller are not touched: each
+stays with its LP position and pays at the end like any other. An LP `unstake` before the unlock
+forfeits only that LP reservation, and the v3 reservation still pays at the end. The `withdraw`
+itself charges the penalty and forfeits weight (see "The reward, the weight and the penalty"). The LP
 reservation follows the position: the vault's `rebalance` moves it to the new tokenId scaled by
 min(1, valueNew / valueOld) (never up); an `unstake` before the unlock forfeits it; after the
 unlock either one SETTLES it (`LpBonusSettled(tokenId, user)`, view `lpSettled(tokenId)`): it stays
@@ -875,6 +878,50 @@ still HELD by the vault for its user (`stakerOf(tokenId) == user`), and never on
 notification failed before the unlock); any other record is stale and pays nothing (2026-11-10, see
 below). Forfeited amounts stay in the vault as surplus
 (`recoverSurplus(to, amount)`, owner). `totalLpReserved()` is the LP part of `totalReserved()`.
+
+**The reward, the weight and the penalty (Road to Mainnet Staking, 2026-12-10).**
+
+- The rate of a wallet is `amount + bonus`: its principal plus the loyalty bonus that belongs to the
+  stake (`stakeInfo(user)` returns `amount, bonus, accumulatedWeight, lastUpdateTime`). The bonus
+  $ASSET itself stays in the bonus vault and is claimed there after the end. A direct `stake` adds
+  its own 5 % to `bonus` before the cutoff; a route bonus is added when the migrator's `reserve`
+  makes the bonus vault call `pool.creditBonus(user, amount)` (only the linked bonus vault may call
+  it). The LP part of a "join LP" bonus (`reserveLp`) is NOT credited. `totalWeightedStaked()` is the
+  sum of the rates.
+- Weight accumulates as rate x seconds inside `[activationEpoch, endEpoch]`. A checkpoint runs before
+  every change, so no change counts backwards.
+- THE BURN DAY. A delivery (the transition) is weighted from the burn: the delivery module calls
+  `pool.recordBurnTime(holder, burnTime)` (migrator only, transient storage, this transaction only),
+  and `stakeFor` and `creditBonus` then add `delta x (min(now, endEpoch) - max(burnTime,
+  activationEpoch))` when positive (`WeightBackdated(user, amount, burnTime, weight)`). A direct
+  `stake` and the migrator's direct routes have no burn time.
+- The reward pool is the reward token (USDC) the owner sends in with `addRewards(amount)`: the
+  owner is the timelock, so it goes through a batch, see "Funding the reward pool" below. After
+  the end `unstake()` pays the whole principal and `totalRewards x walletWeight /
+  totalEffectiveWeight` (rounded down), and needs `totalRewards > 0` ("Rewards not funded").
+  `emergencyUnstake()` pays the principal only and forfeits nothing: its share stays in the
+  denominator and is never paid. `recoverExcessRewards()` (owner, after the end) moves what is not
+  owed any more.
+- Leaving before the end, `withdraw(amount)`: from `activationEpoch` on, a penalty on the withdrawn
+  $ASSET, 50 % at the activation falling in a straight line to 5 % at the end
+  (`amount x (4,500 x remaining + 500 x duration) / (duration x 10,000)`), goes to
+  `penaltyReceiver()` in $ASSET and the wallet receives the rest; the weight of the withdrawn
+  principal and of the whole bonus is forfeited, `ceil(accumulatedWeight x (amount + bonus) /
+  (principal + bonus))`, so the others share the reward. Always, the wallet's `bonus` becomes 0 and
+  the vault forfeits the reservation of the stake. Before the activation: no penalty, no weight.
+- Worked example (90 days): 100 $ASSET + 10 bonus, 50 withdrawn on day 45. Built-up weight 110 x 45
+  = 4,950 (day units); forfeited 4,950 x 60 / 110 = 2,700; kept 2,250 (= 50 x 45), and it continues
+  at rate 50. Penalty 5 % + 45 % x 45 / 90 = 27.5 %: 36.25 $ASSET to the wallet, 13.75 to the
+  penalty receiver.
+- Worked example (75,000 USDC, 90 days): X moves 100 with a 10 % option on day 0 (rate 110), Y
+  stakes 100 directly on day 0 (5 %, rate 105), Z stakes 100 on day 61 (the cutoff, no bonus, 29
+  days). Weights 9,900 / 9,450 / 2,900, total 22,250; rewards 33,370.79 / 31,853.93 / 9,775.28 USDC.
+- The pool is deployed FRESH for Road to Mainnet Staking. Its storage keeps the stack #6 layout and
+  passes the upgrade validator, but a proxy upgraded to this code while it holds stakes would not
+  have those stakes in its new totals (and would have no reward token and no penalty receiver).
+- Deploy or upgrade the pool and the bonus vault TOGETHER: a new bonus vault on an old pool reverts
+  every route reservation (no `creditBonus`), a new pool on an old bonus vault leaves route bonuses
+  out of the rate. A new delivery module needs the new pool too (`recordBurnTime`).
 
 **The new-stake bonus (decision of 2026-11-12, time rule of 2026-11-17).** A stake made DIRECTLY
 in the v3 pool (`stake(amount, deadline, signature)`, the voucher path, "stake more" included; not
@@ -938,33 +985,46 @@ vault no longer holds for its user (`LpBonusForfeited`); after the unlock it set
 record (`LpBonusSettled`) and forfeits a record that is neither settled, nor missed-after, nor held;
 a settled record is never touched. `totalLpReserved()` therefore does not stay inflated.
 
-**The v3 pool, a separate minimal contract (decision of 2026-11-10).** `WeightedStakingPoolV3`
-holds each wallet's $ASSET principal for the window and pays it back; it has no weight multiplier,
-no USDC reward and no penalty. Its whole surface:
+**The v3 pool (`WeightedStakingPoolV3`, Road to Mainnet Staking, 2026-12-10).** Its whole surface:
 
 | Call | Who / when | What it does |
 |---|---|---|
-| `stake(amount, deadline, signature)` | anyone, before `endEpoch` | pulls `amount` from the caller; needs the backend's EIP-712 `StakeVoucher(address user,uint256 nonce,uint256 deadline)`, domain `("WeightedStakingPool", "1", chainId, pool proxy)`, signed by `signer()`, over the caller's next `nonces(user)`; the nonce is spent (`NonceUsed`). The voucher binds no amount. With a bonus vault linked it reserves the new-stake bonus (`previewStakeBonus(amount)`, route 4, see above) and reverts with the vault |
-| `stakeFor(user, amount)` | the `migrator()` only, before `endEpoch` | pulls from the migrator, credits `user` (`Staked` then `StakedFor`) |
-| `withdraw(amount)` | a staker, before `endEpoch` | the principal back in full; `bonusVault().onEarlyExit(user)` forfeits the whole v3 reservation AND every active LP reservation of the user, for any amount withdrawn, fail closed (also before the activation) |
-| `unstake()` / `emergencyUnstake()` | a staker, from `endEpoch` | the whole principal (`Unstaked` / `EmergencyUnstaked`); `emergencyUnstake` is kept on purpose and can be removed by a later upgrade |
-| `setSigner`, `setMigrator`, `setBonusVault`, `recoverERC20`, `upgradeToAndCall`, `transferOwnership` | the owner (the timelock) | `renounceOwnership` reverts. `setBonusVault`: before `endEpoch` a linked vault can be neither unlinked nor replaced (`BonusVaultLocked(current, endEpoch)`); linking from zero is always allowed. If the bonus vault reverts, upgrade it, never unlink it. `recoverERC20`: any token in full; of $ASSET only `balanceOf(pool) - totalStaked` (`SurplusExceeded(requested, available)` above it) |
+| `stake(amount, deadline, signature)` | anyone, before `endEpoch` | pulls `amount` from the caller; needs the backend's EIP-712 `StakeVoucher(address user,uint256 nonce,uint256 deadline)`, domain `("WeightedStakingPool", "1", chainId, pool proxy)`, signed by `signer()`, over the caller's next `nonces(user)`; the nonce is spent (`NonceUsed`). The voucher binds no amount. With a bonus vault linked and before the cutoff it adds the new-stake bonus to the caller's rate (`BonusCredited`) and reserves it in the vault (`previewStakeBonus(amount)`, route 4); it reverts with the vault |
+| `stakeFor(user, amount)` | the `migrator()` only, before `endEpoch` | pulls from the migrator, credits `user` (`Staked` then `StakedFor`), weighted from the burn when a burn time is recorded |
+| `creditBonus(user, amount)` | the `bonusVault()` only, before `endEpoch` | adds `amount` to `user`'s bonus in the rate (`BonusCredited`), weighted from the burn when a burn time is recorded (`NotBonusVault(caller, bonusVault)` otherwise) |
+| `recordBurnTime(holder, burnTime)` | the `migrator()` only | records the burn time of `holder` for this transaction (transient storage) |
+| `withdraw(amount)` | a staker, before `endEpoch` | the penalty to `penaltyReceiver()` and the rest to the staker, the weight of the amount and of the bonus forfeited (both from the activation on), the bonus to 0, and `bonusVault().onEarlyExit(user)` forfeits the reservation of the stake (fail closed, also before the activation); no LP reservation is touched |
+| `unstake()` | a staker, from `endEpoch`, once `totalRewards > 0` | the whole principal and the reward (`Unstaked`); returns the reward |
+| `emergencyUnstake()` | a staker, from `endEpoch` | the whole principal, no reward, no forfeiture (`EmergencyUnstaked`) |
+| `addRewards(amount)`, `recoverExcessRewards()` | the owner (the timelock) | the reward pool in, from the caller (`RewardsAdded`); after the end, the reward token not owed any more out |
+| `setSigner`, `setMigrator`, `setBonusVault`, `recoverERC20`, `upgradeToAndCall`, `transferOwnership` | the owner (the timelock) | `renounceOwnership` reverts. `setBonusVault`: before `endEpoch` a linked vault can be neither unlinked nor replaced (`BonusVaultLocked(current, endEpoch)`); linking from zero is always allowed. `recoverERC20`: never the reward token ("Cannot recover reward token"); of $ASSET only `balanceOf(pool) - totalStaked` (`SurplusExceeded(requested, available)` above it); any other token in full |
 
-Views: `stakingToken()`, `activationEpoch()`, `endEpoch()`, `signer()`, `migrator()`, `bonusVault()`,
-`totalStaked()`, `stakes(user)` (the principal, ONE word under the old selector: vendor the new ABI
-with the upgrade), `nonces(user)`,
-`STAKE_VOUCHER_TYPEHASH()`, `STAKE_BONUS_BPS()`, `BONUS_MIN_DAYS_LEFT()`, `bonusCutoff()`,
-`previewStakeBonus(amount)`. `activationEpoch` gates no action and, since 2026-11-17, no longer
-enters the bonus either.
-Events: `PoolInitialized(stakingToken, activationEpoch, endEpoch,
-signer)`, `Staked(user, amount)`, `StakedFor(user, by, amount)`, `Withdrawn(user, amount)`,
-`Unstaked(user, amount)`, `EmergencyUnstaked(user, amount)`, `NonceUsed(user, nonce)`,
+Views: `stakingToken()`, `rewardToken()`, `activationEpoch()`, `endEpoch()`, `poolDuration()`,
+`penaltyReceiver()`, `signer()`, `migrator()`, `bonusVault()`, `totalStaked()`,
+`totalWeightedStaked()`, `totalAccumulatedWeight()`, `totalForfeitedWeight()`,
+`globalLastUpdateTime()`, `totalRewards()`, `totalRewardsClaimed()`, `totalPenalized()`,
+`stakes(user)` (the principal, one word), `stakeInfo(user)`, `claimedRewards(user)`, `nonces(user)`,
+`getUserWeight(user)`, `getTotalEffectiveWeight()`, `getPendingReward(user)`,
+`getCurrentPenaltyPct()` (basis points), `getCurrentPenalty(user)` (on the whole principal),
+`STAKE_VOUCHER_TYPEHASH()`, `STAKE_BONUS_BPS()`, `BONUS_MIN_DAYS_LEFT()`, `MAX_PENALTY_BPS()`,
+`MIN_PENALTY_BPS()`, `BPS_DENOMINATOR()`, `bonusCutoff()`, `previewStakeBonus(amount)`.
+Events: `PoolInitialized(stakingToken, activationEpoch, endEpoch, signer)`,
+`RewardTermsInitialized(rewardToken, penaltyReceiver, maxPenaltyBps, minPenaltyBps, bpsDenominator)`,
+`Staked(user, amount)`, `StakedFor(user, by, amount)`, `BonusCredited(user, amount)`,
+`WeightBackdated(user, amount, burnTime, weight)`, `Withdrawn(user, amount, forfeitedWeight, penalty)`,
+`Unstaked(user, amount, reward, claimedRewards, userWeight, totalEffectiveWeight)`,
+`EmergencyUnstaked(user, amount)`, `RewardsAdded(amount, totalRewards)`,
+`StakeUpdated(user, amount, bonus, accumulatedWeight, timestamp)`,
+`GlobalUpdated(totalStaked, totalWeightedStaked, totalAccumulatedWeight, totalForfeitedWeight,
+totalPenalized, totalRewardsClaimed, timestamp)`, `NonceUsed(user, nonce)`,
 `SignerChanged(oldSigner, newSigner)`, `MigratorSet(previous, new)`, `BonusVaultSet(previous, new)`.
 What each wallet brought in per route stays in the migrator's events: `Compounded(user, principal,
 usdcIn, assetBought, staked, bonus)`, `MovedToLp(user, tokenId, usdcIn, assetToLp, restaked,
 lpBonus, v3Bonus)` (+ `UsdcRefunded(user, amount)` for the USDC the position did not take),
-`ClaimRestaked(user, principal, bonus)`. The fields of the stack #6 layout the pool no longer uses
-stay in storage as deprecated slots (audit notes item 19).
+`ClaimRestaked(user, principal, bonus)`. Storage: the stack #6 layout, the reward and weight fields
+written again under their old names, `StakeInfo.weight` holding the bonus (old member name kept: the
+upgrade validator does not read a rename annotation on a struct member), `penaltyReceiver` appended
+(audit notes item 19).
 
 The LP vault refuses to unlink or replace the listener while its `totalLpReserved()` is above zero
 (`ListenerHasReservations`); the v3-pool reservations do not hold the link. It also refuses a
@@ -979,7 +1039,11 @@ refuses `setVault` while `totalLpReserved()` is above zero (`LpReservationsOutst
 
 ### Deploying (`scripts/deploy-staking-v3.js`)
 
-The new-stake bonus (2026-11-12) needs no change to the script: the bonus vault's initializer
+Road to Mainnet Staking (2026-12-10): the pool's initializer takes the reward token and the penalty
+receiver, `initialize(owner, $ASSET, rewardToken, activation, end, stakeSigner, penaltyReceiver)`
+(`V3_REWARD_TOKEN`, default `V3_USDC`; `V3_PENALTY_RECEIVER`, required; both recorded in
+deployments.json). The reward pool is funded after the batch (below). The new-stake bonus
+(2026-11-12) needs no change to the script: the bonus vault's initializer
 already records the pool as its `pool()`, and the pool's existing `setBonusVault` link is the one
 `stake` calls. The bonus vault's initializer takes no cap since 2026-11-12 (`initialize(owner,
 bonusToken, migrator, pool, vault)`). A live pair gets the rule by upgrading BOTH proxies (the pool
@@ -992,6 +1056,7 @@ IMPL_TARGET=LPStakingVault npx hardhat run scripts/deploy-implementation.js --ne
 
 # 1. the three proxies, the direct wiring, the nominations and the timelock batch file
 V3_ACTIVATION_EPOCH=<unix> V3_END_EPOCH=<unix> V3_STAKE_SIGNER=0xBackendKey \
+  V3_PENALTY_RECEIVER=0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a \
   V3_VAULT_IMPLEMENTATION=0xNewVaultImpl \
   npx hardhat run scripts/deploy-staking-v3.js --network sepolia
 
@@ -1024,6 +1089,8 @@ on mainnet.
 |---|---|---|
 | `V3_ACTIVATION_EPOCH`, `V3_END_EPOCH` | the v3 active period; the end is the bonus unlock | required |
 | `V3_STAKE_SIGNER` | the v3 pool's `StakeVoucher` signer (a direct `stake`) | required |
+| `V3_PENALTY_RECEIVER` | the receiver of the early-withdrawal penalty, in $ASSET | required |
+| `V3_REWARD_TOKEN` | the reward pool's token (must not be `V3_ASSET`) | `V3_USDC` |
 | `V3_MIGRATOR_SIGNER` | the `TransitionVoucher` signer | `V3_STAKE_SIGNER` |
 | `V3_ASSET`, `V3_USDC` | the two tokens | the `LPZapper` entry's `asset`, `usdc` |
 | `V3_LP_VAULT`, `V3_TIMELOCK` | the vault and the owner | the registry entries |
@@ -1033,8 +1100,26 @@ on mainnet.
 | `LP_BONUS_HOOK_GAS`, `LP_BONUS_LISTENER_GAS` | the vault's hook gas allowances (see "Measuring the hook gas" below) | 400000, 1000000 |
 | `V3_BATCH_FILE` | where the batch file goes | a file in the OS temp dir |
 
+**Funding the reward pool (`scripts/v3-add-rewards-batch.js`, 2026-12-10).** `addRewards(amount)`
+is owner-only and pulls the reward token FROM ITS CALLER, so the timelock itself holds the USDC and
+approves the pool. The script never sends a transaction: it reads the pool's owner (the timelock)
+and reward token, warns when the timelock holds less than the amount, and writes a two-call batch,
+`<rewardToken>.approve(pool, amount)` then `WeightedStakingPoolV3.addRewards(amount)`. Send the USDC
+to the timelock first (a plain transfer), then schedule and execute the batch. `addRewards` adds
+up; a second funding of the same amount needs another `TIMELOCK_SALT_TAG`.
+
+```bash
+V3_REWARD_AMOUNT=75000 [V3_POOL=0xPool] [V3_BATCH_FILE=<file>] \
+  npx hardhat run scripts/v3-add-rewards-batch.js --network avalanche-fuji
+TIMELOCK_ACTION=schedule-batch TIMELOCK_BATCH=<file> TIMELOCK_SALT_TAG=v3-add-rewards \
+  npx hardhat run scripts/lp-timelock.js --network avalanche-fuji
+TIMELOCK_ACTION=execute-batch  TIMELOCK_BATCH=<file> TIMELOCK_SALT_TAG=v3-add-rewards \
+  npx hardhat run scripts/lp-timelock.js --network avalanche-fuji
+```
+
 Owner-tier calls on the new contracts go through `lp-timelock.js` (`setMigrator`, `setBonusVault`,
-`setSigner` on the pool, `setPool`, `setVault`, `recoverSurplusAmount` on
+`setSigner`, `addRewards`, `recoverExcessRewards` on the pool, `approve` on the reward token (the
+timelock's own allowance, for `addRewards`), `setPool`, `setVault`, `recoverSurplusAmount` on
 the bonus vault,
 `setRates` on the migrator, `upgradeToAndCall`, `transferOwnership`, `acceptOwnership`, and
 `setBonusListener` and `setBonusHookGas` on the vault). The migrator's `setSigner`, `setTwapParams`, `pauseCompound` and

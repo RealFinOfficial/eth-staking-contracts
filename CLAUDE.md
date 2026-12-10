@@ -268,16 +268,29 @@ operation, then funding and `lp-epoch.js set-amount`.
 Three more UUPS proxies under `contracts/staking-v3/`, owned by the `LPTimelock` after a two-step
 handover (the deployer wires them, nominates the timelock, the timelock batch accepts):
 
-- **`WeightedStakingPoolV3.sol`** — a SEPARATE MINIMAL pool (decision of 2026-11-10), not a copy
-  of v2: it holds the $ASSET principal for the window and pays it back. No weight, no USDC reward,
-  no penalty. `stake(amount, deadline, signature)` behind the backend's EIP-712
+- **`WeightedStakingPoolV3.sol`** — the pool of **Road to Mainnet Staking** (the name for people
+  since the correction of 2026-12-10; the code keeps "V3"). It pays a USDC reward pool split after
+  the end by weight and charges a penalty for leaving early, like the earlier campaign, WITHOUT the
+  signed multiplier: a wallet's rate is `amount + bonus` (principal + the loyalty bonus of the stake,
+  `stakeInfo(user)`), weight = rate x seconds inside `[activationEpoch, endEpoch]`, a checkpoint
+  before every change. `stake(amount, deadline, signature)` behind the backend's EIP-712
   `StakeVoucher(address user,uint256 nonce,uint256 deadline)` (domain `WeightedStakingPool` / `1`,
-  signed by `signer`, per-user nonce), `stakeFor(user, amount)` (only `migrator`; tokens pulled from
-  the migrator), `withdraw(amount)` before the end (principal in full, `bonusVault.onEarlyExit(user)`
-  fail closed), `unstake()` / `emergencyUnstake()` after the end, `setSigner` / `setMigrator` /
-  `setBonusVault` / `recoverERC20` (owner), renounce disabled. Accounting: `stakes(user)` and
-  `totalStaked()`. The v2-shaped fields of the stack #6 layout stay as deprecated slots, never written.
-  A direct `stake` reserves the new-stake bonus (`STAKE_BONUS_BPS` 500, route 4, `previewStakeBonus`).
+  signed by `signer`, per-user nonce) adds its own 5 % bonus to the rate before the cutoff and
+  reserves it (`STAKE_BONUS_BPS` 500, route 4, `previewStakeBonus`); `stakeFor(user, amount)` (only
+  `migrator`; tokens pulled from the migrator); `creditBonus(user, amount)` (only the linked bonus
+  vault: its `reserve` credits a route bonus; `reserveLp` is never credited); `recordBurnTime(holder,
+  burnTime)` (only `migrator`: the delivery module dates the weight of a delivery back to the burn,
+  transient storage); `withdraw(amount)` before the end (from the activation: a penalty 50 % -> 5 %
+  in a straight line to `penaltyReceiver`, the weight of the amount and of the whole bonus forfeited,
+  rounded up; always: the bonus to 0 and `bonusVault.onEarlyExit(user)` fail closed);
+  `unstake()` after the end (principal + `totalRewards x weight / totalEffectiveWeight`, needs
+  `totalRewards > 0`), `emergencyUnstake()` (principal only, no forfeiture); `addRewards` /
+  `recoverExcessRewards` / `setSigner` / `setMigrator` / `setBonusVault` / `recoverERC20` (owner;
+  never the reward token), renounce disabled. The stack #6 layout's reward fields are written again
+  under their old names; `StakeInfo.weight` holds the bonus (the upgrade validator does not read a
+  rename annotation on a struct member); `penaltyReceiver` is appended. Deployed FRESH: a proxy
+  upgraded with stakes in it would not have them in its totals. The reward pool goes in through a
+  timelock batch (`scripts/v3-add-rewards-batch.js`: approve + `addRewards`).
   - **The 30-day bonus rule (2026-11-17).** Every way into v3.0 (direct stake, "stake more", and
     the three migrator routes, both parts of `moveToLp` included) reserves its FULL rate, never
     scaled by time, only while `block.timestamp < pool.bonusCutoff()` = `endEpoch - 29 days` (30
@@ -291,9 +304,11 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
     pool reverts every route, because the old pool has no `bonusCutoff()`. A new pool with the old
     migrator is the opposite risk: the old migrator still reserves the full route bonuses after the
     cutoff.
-- **`V3BonusVault.sol`** — the bonus book: `reserve(user, amount, unlockAt, route)` and
-  `reserveLp(tokenId, user, amount, unlockAt)` (migrator only), `onEarlyExit(user)` (pool only:
-  forfeits the WHOLE v3 reservation before the unlock), `onUnstake` / `onRebalance` (vault only,
+- **`V3BonusVault.sol`** — the bonus book: `reserve(user, amount, unlockAt, route)` (migrator
+  only; since 2026-12-10 it also calls `pool.creditBonus(user, amount)`, fail closed) and
+  `reserveLp(tokenId, user, amount, unlockAt)` (migrator only, never credited), `onEarlyExit(user)`
+  (pool only: forfeits the WHOLE v3 reservation before the unlock and, since 2026-12-10, NO LP
+  reservation), `onUnstake` / `onRebalance` (vault only,
   `BonusEscrow` semantics: move + down-only scaling, forfeit before the unlock, no-op after),
   `fund(amount)` (anyone), `claim()` (the caller's unlocked v3 + LP amounts, all or nothing,
   `InsufficientFunds(requested, available)`), `recoverSurplus(to, amount)`, `setMigrator` /
@@ -334,7 +349,11 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   = `deliveryOf(holder).nextNonce`, cumulative limits <= the eligible amounts), the bonus by the
   voucher's `burnTime`, route 1 under the swap floor `swapLimitBps` (operator, 1..1,000, start 300).
   The three entries' bodies are in `StakingMigratorDeliveries.sol`, reached by `delegatecall`
-  (the migrator would not fit EIP-170 otherwise); shared code in `StakingMigratorBase.sol`.
+  (the migrator would not fit EIP-170 otherwise); shared code in `StakingMigratorBase.sol`. Since
+  2026-12-10 `_useDelivery` passes the voucher's checked `burnTime` to `pool.recordBurnTime`, so a
+  delivery is weighted from the burn; the migrator itself is unchanged (runtime 24,256 bytes).
+  Deploy or upgrade the pool, the bonus vault and the migrator (its module) TOGETHER: a new vault
+  on an old pool reverts every route reservation, a new module on an old pool every delivery.
 
 Deploy: `scripts/deploy-staking-v3.js` (see scripts/README.md "Staking v3"); the sw2 rehearsal pool:
 `scripts/deploy-weighted-test.js`. Audit scope note: item 19 of `docs/lp-staking-audit-notes.md`.
@@ -560,7 +579,8 @@ stack has no ApeBond route at all.
 
 **Staking v3** has no tier of its own either: the Foundry unit suites
 `{WeightedStakingPoolV3,V3BonusVault,StakingMigrator,VaultBonusListener}.t.sol`, `fuzz/StakingV3Fuzz.t.sol`,
-`invariant/V3BonusVaultInvariants.t.sol`, the transition's `{TransitionReceiver,MigratorDelivery}.t.sol`,
+`invariant/V3BonusVaultInvariants.t.sol`, `invariant/WeightedStakingPoolV3Invariants.t.sol` (the
+reward invariants of 2026-12-10), the transition's `{TransitionReceiver,MigratorDelivery}.t.sol`,
 `fuzz/TransitionFuzz.t.sol`, `invariant/TransitionInvariants.t.sol` and Hardhat's `test/staking-v3/`,
 and the in-process Sepolia-fork suite
 `integration/StakingV3SepoliaFork.test.js` (a fresh tREAL/tUSDC pool on the real Sepolia Uniswap
