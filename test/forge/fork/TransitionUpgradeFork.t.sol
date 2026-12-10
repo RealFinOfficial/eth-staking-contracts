@@ -25,12 +25,12 @@ interface IOperatorOf {
  *         fork at a pinned block, nothing is sent.
  *
  *  Since 2026-12-10 (Road to Mainnet Staking) the delivery module tells the pool the burn time
- *  (`recordBurnTime`) and the bonus vault credits the pool (`creditBonus`), so a new migrator
- *  needs the pool and the bonus vault on the new code: the fork upgrades the live pool and bonus
- *  vault first, as the same timelock, the way one batch would. Only the new holder's own stake is
- *  checked on the upgraded pool: the live pool's older stakes are not in its new reward totals
- *  (Road to Mainnet Staking is deployed on fresh proxies).
- *
+ *  (`recordBurnTime`) and the bonus vault credits the pool (`creditBonus`). The live pool runs the
+ *  minimal code without them and holds stakes, so it is NOT upgraded in place (an upgraded proxy
+ *  with stakes locks its exits; `deploy-implementation.js` refuses it): the fork shows that a
+ *  delivery through the upgraded live migrator into the OLD live pool reverts, then rolls the
+ *  campaign out the supported way, on NEW proxies (pool, bonus vault, migrator, receiver) beside
+ *  the live LP vault, and delivers there. *
  *  The endpoint rule is the fork tier's (BaseForge): no endpoint and none configured -> skip; an
  *  endpoint configured but missing -> fail.
  */
@@ -101,58 +101,148 @@ contract TransitionUpgradeForkTest is Test {
         _deliverRouteThree(receiver, b);
     }
 
-    /// @dev The one timelock operation of spec 01 §9.10, sent as the timelock on the fork, after
-    ///      the upgrade of the live pool and bonus vault to the code of 2026-12-10.
+    /// @dev The one timelock operation of spec 01 §9.10, sent as the timelock on the fork.
     function _upgrade() internal returns (TransitionReceiver receiver) {
-        vm.startPrank(TIMELOCK);
-        WeightedStakingPoolV3(m.stakingPool()).upgradeToAndCall(address(new WeightedStakingPoolV3()), "");
-        V3BonusVault(m.bonusVault()).upgradeToAndCall(address(new V3BonusVault()), "");
-        vm.stopPrank();
         address newImpl = address(new StakingMigrator(address(m.lpVault()), m.usdc(), m.asset()));
-        TransitionReceiver impl = new TransitionReceiver(MIGRATOR);
-        receiver = TransitionReceiver(
+        receiver = _newReceiver(MIGRATOR);
+        vm.prank(TIMELOCK);
+        m.upgradeToAndCall(newImpl, abi.encodeCall(StakingMigrator.initializeTransition, (address(receiver))));
+    }
+
+    function _newReceiver(address migrator_) internal returns (TransitionReceiver) {
+        TransitionReceiver impl = new TransitionReceiver(migrator_);
+        return TransitionReceiver(
             address(
                 new LPProxy(
                     address(impl), abi.encodeCall(TransitionReceiver.initialize, (TIMELOCK, makeAddr("deliverer")))
                 )
             )
         );
-        vm.prank(TIMELOCK);
-        m.upgradeToAndCall(newImpl, abi.encodeCall(StakingMigrator.initializeTransition, (address(receiver))));
     }
 
-    /// @dev A route-3 delivery on the real stack. The operator rotates the voucher signer to a test
-    ///      key (operator tier, undelayed), as it would after a leak.
-    function _deliverRouteThree(TransitionReceiver receiver, Before memory b) internal {
-        (address testSigner, uint256 testPk) = makeAddrAndKey("testVoucherSigner");
-        vm.prank(IOperatorOf(address(m.lpVault())).operator());
-        m.setSigner(testSigner);
-
-        address holder = makeAddr("forkHolder");
-        uint256 amount = 1_000e18;
-        address at_ = receiver.receivingAddressOf(holder, 3);
-        deal(m.asset(), at_, amount);
-        ITransitionMigrator.DeliveryVoucher memory v;
+    /// @dev A signed route-3 delivery voucher of `amount` for `holder` (burn one minute ago).
+    function _voucher(StakingMigrator mig, uint256 pk, address holder, uint256 amount)
+        internal
+        view
+        returns (ITransitionMigrator.DeliveryVoucher memory v)
+    {
         v.route = 3;
         v.eligiblePrincipal = amount;
         v.assetLimit = amount;
         v.burnTime = block.timestamp - 60;
         v.deadline = block.timestamp + 1 hours;
-        bytes32 digest = m.deliveryVoucherDigest(holder, 3, amount, 0, amount, 0, v.burnTime, 0, v.deadline);
-        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(testPk, digest);
+        bytes32 digest = mig.deliveryVoucherDigest(holder, 3, amount, 0, amount, 0, v.burnTime, 0, v.deadline);
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(pk, digest);
         v.signature = abi.encodePacked(sr, ss, sv);
+    }
 
-        (uint256 reserved0,) = V3BonusVault(b.bonusVault).reservedOf(holder);
+    struct FreshSet {
+        WeightedStakingPoolV3 pool;
+        V3BonusVault bonus;
+        StakingMigrator migrator;
+        TransitionReceiver receiver;
+    }
+
+    function _freshPool(address signer_) internal returns (WeightedStakingPoolV3) {
+        bytes memory init = abi.encodeCall(
+            WeightedStakingPoolV3.initialize,
+            (
+                address(this),
+                m.asset(),
+                m.usdc(),
+                block.timestamp,
+                block.timestamp + 90 days,
+                signer_,
+                0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a
+            )
+        );
+        return WeightedStakingPoolV3(address(new LPProxy(address(new WeightedStakingPoolV3()), init)));
+    }
+
+    /// @dev NEW proxies beside the live LP vault, wired the way deploy-staking-v3.js wires a fresh set.
+    ///      The valuation window is the 300 s minimum: the live pool's observation cardinality (301)
+    ///      at the pinned block does not serve 1,800 s, and route 3 never values a USDC leg.
+    function _freshSet(address signer_, Before memory b)
+        internal
+        returns (WeightedStakingPoolV3, V3BonusVault, StakingMigrator, TransitionReceiver)
+    {
+        FreshSet memory f;
+        f.pool = _freshPool(signer_);
+        f.bonus = V3BonusVault(
+            address(
+                new LPProxy(
+                    address(new V3BonusVault()),
+                    abi.encodeCall(
+                        V3BonusVault.initialize, (address(this), m.asset(), address(0), address(f.pool), address(0))
+                    )
+                )
+            )
+        );
+        bytes memory init = abi.encodeCall(
+            StakingMigrator.initialize,
+            (address(this), address(f.pool), address(f.bonus), signer_, b.twapWindow, b.maxDev, uint32(300))
+        );
+        f.migrator = StakingMigrator(
+            address(new LPProxy(address(new StakingMigrator(address(m.lpVault()), m.usdc(), m.asset())), init))
+        );
+        f.receiver = _newReceiver(address(f.migrator));
+        f.migrator.initializeTransition(address(f.receiver));
+        f.pool.setBonusVault(address(f.bonus));
+        f.pool.setMigrator(address(f.migrator));
+        f.bonus.setMigrator(address(f.migrator));
+        return (f.pool, f.bonus, f.migrator, f.receiver);
+    }
+
+    /// @dev The live set: a delivery into the OLD live pool reverts (it has no `recordBurnTime`),
+    ///      and that pool is not on the reward revision and holds stakes, so it is not upgraded.
+    ///      Then the supported roll-out: NEW proxies beside the live LP vault, a route-3 delivery
+    ///      staked on the new pool, its bonus reserved and credited into the rate, weighted from the
+    ///      burn.
+    function _deliverRouteThree(TransitionReceiver receiver, Before memory b) internal {
+        (address testSigner, uint256 testPk) = makeAddrAndKey("testVoucherSigner");
+        vm.prank(IOperatorOf(address(m.lpVault())).operator());
+        m.setSigner(testSigner);
+        _liveDeliveryReverts(receiver, b, testPk);
+        _freshDelivery(b, testSigner, testPk);
+    }
+
+    function _limits() internal view returns (ITransitionMigrator.DeliveryLimits memory) {
+        return ITransitionMigrator.DeliveryLimits(0, 0, 0, block.timestamp + 1 hours);
+    }
+
+    function _liveDeliveryReverts(TransitionReceiver receiver, Before memory b, uint256 testPk) internal {
+        address holder = makeAddr("forkHolder");
+        deal(m.asset(), receiver.receivingAddressOf(holder, 3), 1_000e18);
+        ITransitionMigrator.DeliveryVoucher memory v = _voucher(m, testPk, holder, 1_000e18);
+        ITransitionMigrator.DeliveryLimits memory limits = _limits();
         vm.prank(holder);
-        receiver.deliver(holder, 3, ITransitionMigrator.DeliveryLimits(0, 0, 0, block.timestamp + 1 hours), v);
-        WeightedStakingPoolV3 pool = WeightedStakingPoolV3(b.stakingPool);
-        assertEq(pool.stakes(holder), amount, "staked on the live v3 pool");
-        (uint256 reserved1,) = V3BonusVault(b.bonusVault).reservedOf(holder);
-        uint256 expected = v.burnTime < pool.bonusCutoff() ? amount * b.restakeBps / 10_000 : 0;
-        assertEq(reserved1 - reserved0, expected, "the bonus by the burn time");
-        (, uint256 bonus,,) = pool.stakeInfo(holder);
-        assertEq(bonus, expected, "the bonus is credited into the rate");
-        assertEq(IERC20(m.asset()).balanceOf(at_), 0);
-        assertTrue(m.migrated(holder));
+        vm.expectRevert();
+        receiver.deliver(holder, 3, limits, v);
+        (bool onRewardRevision,) = b.stakingPool.staticcall(abi.encodeWithSignature("rewardToken()"));
+        assertFalse(onRewardRevision, "the live pool is not on the reward revision: new proxies are required");
+        assertGt(WeightedStakingPoolV3(b.stakingPool).totalStaked(), 0, "and it holds stakes");
+    }
+
+    function _freshDelivery(Before memory b, address testSigner, uint256 testPk) internal {
+        FreshSet memory f;
+        (f.pool, f.bonus, f.migrator, f.receiver) = _freshSet(testSigner, b);
+        address holder = makeAddr("forkHolder");
+        uint256 amount = 1_000e18;
+        address at2 = f.receiver.receivingAddressOf(holder, 3);
+        deal(m.asset(), at2, amount);
+        vm.warp(block.timestamp + 1 days);
+        ITransitionMigrator.DeliveryVoucher memory v = _voucher(f.migrator, testPk, holder, amount);
+        ITransitionMigrator.DeliveryLimits memory limits = _limits();
+        vm.prank(holder);
+        f.receiver.deliver(holder, 3, limits, v);
+        assertEq(f.pool.stakes(holder), amount, "staked on the new pool");
+        uint256 expected = amount * b.restakeBps / 10_000;
+        (uint256 reserved,) = f.bonus.reservedOf(holder);
+        assertEq(reserved, expected, "the bonus by the burn time");
+        (, uint256 inRate,,) = f.pool.stakeInfo(holder);
+        assertEq(inRate, expected, "the bonus is credited into the rate");
+        assertEq(f.pool.getUserWeight(holder), (amount + expected) * 60, "weighted from the burn, a minute back");
+        assertEq(IERC20(m.asset()).balanceOf(at2), 0);
+        assertTrue(f.migrator.migrated(holder));
     }
 }

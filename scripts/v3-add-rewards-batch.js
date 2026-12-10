@@ -25,12 +25,19 @@ const lpTimelock = require("./lp-timelock");
 //   V3_REWARD_AMOUNT   required: the amount in whole tokens of the reward token (decimals read on
 //                      chain), e.g. 75000 for 75,000 USDC; a decimal point is allowed (10.5)
 //   V3_POOL            the WeightedStakingPoolV3 proxy; default the deployments.json entry
+//   V3_TIMELOCK        the chain's LPTimelock; default the deployments.json TimelockController
+//                      entry. The pool's owner() must be exactly this timelock and no ownership
+//                      handover may be pending, or the script stops
+//
+// Since the review fix of 2026-12-10 `addRewards` accepts, at or after the pool's end, only the
+// FIRST funding (`RewardsAlreadyFunded`); the script refuses to build a batch that would revert so.
 //   V3_BATCH_FILE      where to write the batch; default a file in the OS temp dir
 //
 //     V3_REWARD_AMOUNT=75000 npx hardhat run scripts/v3-add-rewards-batch.js --network avalanche-fuji
 
 const POOL_ABI = [
   "function owner() view returns (address)",
+  "function pendingOwner() view returns (address)",
   "function rewardToken() view returns (address)",
   "function endEpoch() view returns (uint256)",
   "function totalRewards() view returns (uint256)",
@@ -54,9 +61,24 @@ function addRewardsOps({ pool, rewardToken, amount }) {
  * Reads the pool and its reward token, checks what would revert and builds the batch. Returns
  * the ops, the batch, the timelock, the amount in base units and the warnings.
  */
-async function buildAddRewards({ poolAddress, wholeAmount, provider = hre.ethers.provider }) {
+async function buildAddRewards({ poolAddress, timelockAddress, wholeAmount, provider = hre.ethers.provider }) {
+  if (!timelockAddress) throw new Error("Set V3_TIMELOCK: no TimelockController is recorded for this chain");
   const pool = new hre.ethers.Contract(poolAddress, POOL_ABI, provider);
-  const timelock = hre.ethers.getAddress(await pool.owner());
+  const timelock = hre.ethers.getAddress(timelockAddress);
+  const owner = hre.ethers.getAddress(await pool.owner());
+  if (owner !== timelock) {
+    throw new Error(
+      `The pool ${poolAddress} is owned by ${owner}, not by the timelock ${timelock}: addRewards is owner-only, ` +
+        "so a timelock batch would revert. Finish the ownership handover (or set V3_TIMELOCK) first"
+    );
+  }
+  const pending = hre.ethers.getAddress(await pool.pendingOwner());
+  if (pending !== hre.ethers.ZeroAddress) {
+    throw new Error(
+      `The pool ${poolAddress} has a pending owner ${pending}: an ownership handover is not finished. ` +
+        "Let it be accepted (or cancelled) before funding the reward pool"
+    );
+  }
   const rewardToken = hre.ethers.getAddress(await pool.rewardToken());
   if (rewardToken === hre.ethers.ZeroAddress) {
     throw new Error(`The pool ${poolAddress} has no reward token: it was not deployed as Road to Mainnet Staking`);
@@ -77,8 +99,17 @@ async function buildAddRewards({ poolAddress, wholeAmount, provider = hre.ethers
     );
   }
   const now = BigInt((await provider.getBlock("latest")).timestamp);
-  if (now >= (await pool.endEpoch())) {
-    warnings.push("The pool has already ended: wallets that unstaked before this funding get no share of it");
+  const end = await pool.endEpoch();
+  const already = await pool.totalRewards();
+  if (now >= end && already > 0n) {
+    throw new Error(
+      `The pool ${poolAddress} has ended (endEpoch ${end}) and already holds a reward pool of ` +
+        `${hre.ethers.formatUnits(already, decimals)}: after the end only the first funding is accepted ` +
+        "(RewardsAlreadyFunded). No batch was written"
+    );
+  }
+  if (now >= end) {
+    warnings.push("The pool has already ended: this is the one late funding it accepts, schedule it once");
   }
   return { ops, batch, timelock, rewardToken, decimals, amount, warnings, symbol: await token.symbol() };
 }
@@ -92,7 +123,8 @@ async function main() {
   const poolAddress = process.env.V3_POOL || pools.registryAddress(chainId, lpTimelock.V3_POOL_KIND);
   if (!poolAddress) throw new Error(`Set V3_POOL: no ${lpTimelock.V3_POOL_KIND} recorded for chain ${chainId}`);
 
-  const result = await buildAddRewards({ poolAddress, wholeAmount: raw });
+  const timelockAddress = process.env.V3_TIMELOCK || pools.registryAddress(chainId, "TimelockController");
+  const result = await buildAddRewards({ poolAddress, timelockAddress, wholeAmount: raw });
   const batchFile =
     process.env.V3_BATCH_FILE || path.join(os.tmpdir(), `v3-add-rewards-${chainId}-${Date.now()}.json`);
   fs.writeFileSync(

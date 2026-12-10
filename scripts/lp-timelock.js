@@ -311,8 +311,9 @@ const OWNER_TIER = {
     signature: "function approve(address spender, uint256 amount)",
     kinds: [REWARD_TOKEN_KIND],
     note:
-      "the timelock's own allowance of a token it holds; used only for the v3 pool's addRewards, " +
-      "which pulls the reward token from the timelock",
+      "the timelock's allowance of the v3 pool's reward token, ONLY inside a batch and ONLY directly " +
+      "before addRewards of the same amount on the spender (the v3 pool); from a batch file the target " +
+      "must be the reward token and the spender the staking contract recorded for the chain",
   },
   setPool: {
     signature: "function setPool(address pool_)",
@@ -712,6 +713,9 @@ function operationId({ target, value = 0n, data, predecessor = PREDECESSOR, salt
  * @param {{target: string, fn: string, args?: Array<unknown>, tag?: string, value?: bigint}} spec
  */
 function buildOperation({ target, fn, args = [], tag = "", value = 0n }) {
+  if (fn === "approve") {
+    throw new Error("approve is allowed only inside a batch, directly before addRewards on the v3 pool it approves");
+  }
   const data = encodeOwnerCall(fn, args);
   const salt = deriveSalt({ target, data, tag });
   return {
@@ -859,6 +863,8 @@ function buildBatch(ops, tag = "") {
     };
   });
 
+  checkApprovals(calls);
+
   const targets = calls.map((call) => call.target);
   const values = calls.map((call) => call.value);
   const payloads = calls.map((call) => call.data);
@@ -874,6 +880,30 @@ function buildBatch(ops, tag = "") {
     salt,
     id: batchOperationId({ targets, values, payloads, salt }),
   };
+}
+
+/**
+ * The one shape an `approve` may take in a batch (review fix of 2026-12-10): it is directly
+ * followed by `addRewards(amount)` on its spender, with the same amount, so the timelock's allowance
+ * is spent in the same transaction and nothing else can use it. Which spender and which token are
+ * allowed for a chain is checked against the registry in `resolveBatchEntry` (batch files).
+ */
+function checkApprovals(calls) {
+  calls.forEach((call, index) => {
+    if (call.fn !== "approve") return;
+    const [spender, amount] = coerceArgs("approve", call.args);
+    const next = calls[index + 1];
+    if (!next || next.fn !== "addRewards") {
+      throw new Error(`Batch call ${index}: approve must be directly followed by addRewards on its spender`);
+    }
+    const [rewardAmount] = coerceArgs("addRewards", next.args);
+    if (ethers.getAddress(String(spender)) !== next.target || BigInt(amount) !== BigInt(rewardAmount)) {
+      throw new Error(
+        `Batch call ${index}: approve(${spender}, ${amount}) must name the addRewards target ${next.target} and its ` +
+          `amount ${rewardAmount}`
+      );
+    }
+  });
 }
 
 /** The `scheduleBatch(...)` calldata a Safe signs. */
@@ -1720,6 +1750,7 @@ function resolveBatchEntry(pools, chainId, entry, index) {
         `or to a raw address`
     );
   }
+  if (fn === "approve") return resolveApproveEntry(pools, chainId, entry, index);
   if (/^0x[0-9a-fA-F]{40}$/.test(target)) {
     return { target: ethers.getAddress(target), fn, args: entry.args };
   }
@@ -1737,6 +1768,33 @@ function resolveBatchEntry(pools, chainId, entry, index) {
     );
   }
   return { target: ethers.getAddress(address), fn, args: entry.args, kind: target };
+}
+
+/**
+ * `approve` from a batch file (review fix of 2026-12-10): the spender must be the staking contract
+ * recorded for the chain (`WeightedStakingPoolV3`) and the target its recorded reward token
+ * (`rewardToken` of that entry), given either as the kind `RewardToken` or as that address.
+ */
+function resolveApproveEntry(pools, chainId, entry, index) {
+  const poolEntry = (pools.readRegistry()[String(chainId)] || {})[V3_POOL_KIND];
+  if (!poolEntry || !poolEntry.address || !poolEntry.rewardToken) {
+    throw new Error(
+      `Batch call ${index}: approve needs the ${V3_POOL_KIND} entry of chain ${chainId} with its rewardToken in ` +
+        "deployments.json (deploy-staking-v3.js records both)"
+    );
+  }
+  const token = ethers.getAddress(poolEntry.rewardToken);
+  const target = entry.target === REWARD_TOKEN_KIND ? token : entry.target;
+  if (typeof target !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(target) || ethers.getAddress(target) !== token) {
+    throw new Error(`Batch call ${index}: approve may target only the reward token ${token} of the staking contract`);
+  }
+  const args = typeof entry.args === "string" ? splitArgs(entry.args) : entry.args || [];
+  if (!args[0] || ethers.getAddress(String(args[0])) !== ethers.getAddress(poolEntry.address)) {
+    throw new Error(
+      `Batch call ${index}: approve may name only the staking contract ${poolEntry.address} as spender — got ${args[0]}`
+    );
+  }
+  return { target: token, fn: "approve", args: entry.args, kind: REWARD_TOKEN_KIND };
 }
 
 /**
@@ -1909,6 +1967,8 @@ module.exports = {
   deriveBatchSalt,
   batchOperationId,
   buildBatch,
+  checkApprovals,
+  resolveApproveEntry,
   encodeScheduleBatch,
   encodeExecuteBatch,
   describeCall,

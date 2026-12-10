@@ -754,4 +754,49 @@ describe("lp-timelock.js — batches", function () {
       expect(stored.minBonusAmount).to.equal(CONFIG.minBonusAmount);
     });
   });
+
+  // Review fix of 2026-12-10: `approve` only right before `addRewards` on its spender, same amount,
+  // and from a batch file only the recorded staking contract as spender on its recorded reward token.
+  describe("the reward token approve", function () {
+    const POOL = "0x00000000000000000000000000000000000000A1";
+    const TOKEN = "0x00000000000000000000000000000000000000B2";
+    const OTHER = "0x00000000000000000000000000000000000000C3";
+    const approve = (spender, amount) => ({ target: TOKEN, kind: "RewardToken", fn: "approve", args: [spender, amount] });
+    const addRewards = (amount, target = POOL) => ({ target, kind: "WeightedStakingPoolV3", fn: "addRewards", args: [amount] });
+    const pools = {
+      readRegistry: () => ({ 31337: { WeightedStakingPoolV3: { address: POOL, rewardToken: TOKEN } } }),
+      registryAddress: () => undefined,
+    };
+
+    it("accepts approve directly before addRewards on its spender with the same amount", function () {
+      expect(lpTimelock.buildBatch([approve(POOL, "5"), addRewards("5")]).calls).to.have.length(2);
+    });
+
+    it("refuses a lone approve, another spender, another amount, and approve as a single operation", function () {
+      expect(() => lpTimelock.buildBatch([approve(POOL, "5")])).to.throw(/directly followed by addRewards/);
+      expect(() => lpTimelock.buildBatch([addRewards("5"), approve(POOL, "5")])).to.throw(/directly followed/);
+      expect(() => lpTimelock.buildBatch([approve(OTHER, "5"), addRewards("5")])).to.throw(/must name the addRewards target/);
+      expect(() => lpTimelock.buildBatch([approve(POOL, "6"), addRewards("5")])).to.throw(/must name the addRewards target/);
+      expect(() => lpTimelock.buildOperation({ target: TOKEN, fn: "approve", args: [POOL, "5"] })).to.throw(
+        /only inside a batch/
+      );
+    });
+
+    it("from a batch file: only the recorded reward token, only the recorded staking contract as spender", function () {
+      const ok = lpTimelock.resolveBatchEntry(pools, 31337, { target: "RewardToken", fn: "approve", args: [POOL, "5"] }, 0);
+      expect(ok.target).to.equal(ethers.getAddress(TOKEN));
+      expect(lpTimelock.resolveBatchEntry(pools, 31337, { target: TOKEN, fn: "approve", args: [POOL, "5"] }, 0).target).to.equal(
+        ethers.getAddress(TOKEN)
+      );
+      expect(() =>
+        lpTimelock.resolveBatchEntry(pools, 31337, { target: OTHER, fn: "approve", args: [POOL, "5"] }, 0)
+      ).to.throw(/only the reward token/);
+      expect(() =>
+        lpTimelock.resolveBatchEntry(pools, 31337, { target: TOKEN, fn: "approve", args: [OTHER, "5"] }, 0)
+      ).to.throw(/only the staking contract/);
+      expect(() =>
+        lpTimelock.resolveBatchEntry({ readRegistry: () => ({}) }, 31337, { target: TOKEN, fn: "approve", args: [POOL, "5"] }, 0)
+      ).to.throw(/needs the WeightedStakingPoolV3 entry/);
+    });
+  });
 });

@@ -1437,13 +1437,13 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(asset.balanceOf(alice) - before, AMOUNT);
     }
 
-    /// @dev The stack #6 path: a proxy running the db26a15 (weighted) implementation, with a
-    ///      direct weighted stake and a migrator stake, upgraded with `upgradeToAndCall(impl, 0x)`:
-    ///      every stored member reads back and the same EIP-712 domain still signs. Only the
-    ///      stored state is pinned: the old weight members are in other units (the db26a15
-    ///      multiplier), so the reward accounting of 2026-12-10 is meaningful only on a fresh
-    ///      proxy, which is how Road to Mainnet Staking is deployed.
-    function test_Storage_UpgradeFromThePreviousImplementationKeepsTheStoredState() public {
+    /// @dev UNSUPPORTED, pinned as a warning (reviews of 2026-12-10): a proxy running the db26a15
+    ///      (weighted) implementation WITH STAKES IN IT, upgraded in place. The stored members read
+    ///      back, but the new accounting does not hold: the penalty goes to a receiver that was never
+    ///      written (address zero), so an early `withdraw` reverts, and `unstake` after the end needs
+    ///      a reward this proxy never had. Road to Mainnet Staking is deployed on NEW proxies only;
+    ///      `deploy-implementation.js` refuses this upgrade.
+    function test_Storage_AnInPlaceUpgradeOfTheWeightedProxyWithStakesBreaksTheExits() public {
         WeightedStakingPoolV3WeightedMock oldImpl = new WeightedStakingPoolV3WeightedMock();
         WeightedStakingPoolV3WeightedMock old = WeightedStakingPoolV3WeightedMock(
             address(
@@ -1490,11 +1490,61 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(upgraded.nonces(alice), 1, "the nonce sequence continues");
         assertEq(upgraded.penaltyReceiver(), address(0), "the appended member was never written");
 
-        // The same EIP-712 domain: a StakeVoucher over the next nonce works on the upgraded proxy.
-        bytes memory next = _signStake(upgraded, alice, FAR_DEADLINE);
+        // The exits are broken: the penalty transfer to address zero reverts the early withdraw,
+        // and the unfunded reward reverts the unstake after the end.
         vm.prank(alice);
-        upgraded.stake(AMOUNT, FAR_DEADLINE, next);
-        assertEq(upgraded.stakes(alice), 2 * AMOUNT);
+        vm.expectRevert();
+        upgraded.withdraw(AMOUNT / 2);
+        vm.warp(end);
+        vm.prank(alice);
+        vm.expectRevert(bytes("Rewards not funded"));
+        upgraded.unstake();
+        assertEq(upgraded.stakes(alice), AMOUNT, "the stake is still locked in");
+    }
+
+    /// @dev UNSUPPORTED, pinned as a warning: a proxy running the MINIMAL pool (5b1174c, the code
+    ///      live on the stack #6 and Fuji sets) with a stake in it, upgraded in place. Its reward
+    ///      fields were never written: `totalWeightedStaked` and `poolDuration` are zero and the
+    ///      reward token is address zero, so `withdraw` (before and in the window), `unstake` and
+    ///      `emergencyUnstake` all revert and the principal is locked. New proxies only.
+    function test_Storage_AnInPlaceUpgradeOfTheMinimalProxyWithAStakeLocksItsExits() public {
+        WeightedStakingPoolV3 q = WeightedStakingPoolV3(
+            address(
+                new LPProxy(
+                    address(new WeightedStakingPoolV3At5b1174c()),
+                    abi.encodeCall(
+                        WeightedStakingPoolV3At5b1174c.initialize,
+                        (address(this), address(asset), start, end, voucherSigner)
+                    )
+                )
+            )
+        );
+        q.setMigrator(carol);
+        vm.prank(carol);
+        asset.approve(address(q), type(uint256).max);
+        vm.prank(carol);
+        q.stakeFor(alice, AMOUNT);
+
+        q.upgradeToAndCall(address(new WeightedStakingPoolV3()), "");
+        assertEq(q.rewardToken(), address(0), "never written by the minimal pool");
+        assertEq(q.totalWeightedStaked(), 0);
+        assertEq(q.poolDuration(), 0);
+
+        vm.prank(alice);
+        vm.expectRevert(); // totalWeightedStaked underflows
+        q.withdraw(AMOUNT);
+        vm.warp(start + 1 days);
+        vm.prank(alice);
+        vm.expectRevert(); // division by a zero poolDuration, or the underflow
+        q.withdraw(AMOUNT);
+        vm.warp(end);
+        vm.prank(alice);
+        vm.expectRevert(bytes("Rewards not funded"));
+        q.unstake();
+        vm.prank(alice);
+        vm.expectRevert(); // totalWeightedStaked underflows
+        q.emergencyUnstake();
+        assertEq(q.stakes(alice), AMOUNT, "the principal is locked");
     }
 
     // ──────────────────────── Reward, weight and penalty (2026-12-10) ─
@@ -1801,6 +1851,44 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
     }
 
     // ── Rewards ──
+
+    /// @dev Review fix of 2026-12-10: after the end only the FIRST funding is possible (a rescue
+    ///      for a late funding: nobody can have unstaked before it, `unstake` needs a funded pool).
+    ///      Before the end several fundings add up; at and after the end a second one reverts.
+    function test_AddRewards_AfterTheEndOnlyTheFirstFunding() public {
+        _fund(p, 1e6);
+        vm.warp(end - 1);
+        _fund(p, 2e6); // the last second of the window: still allowed
+        assertEq(p.totalRewards(), 3e6);
+        vm.warp(end);
+        usdcToken.approve(address(p), 1e6);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardsAlreadyFunded.selector, 3e6, end));
+        p.addRewards(1e6);
+        vm.warp(end + 30 days);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardsAlreadyFunded.selector, 3e6, end));
+        p.addRewards(1e6);
+    }
+
+    /// @dev A pool never funded before its end takes ONE late funding, and the wallets share it in
+    ///      full (the review's example: no late reward can be split unfairly).
+    function test_AddRewards_ALateFirstFundingIsSharedInFull() public {
+        vm.warp(start);
+        _stakeFor(alice, AMOUNT);
+        _stakeFor(bob, AMOUNT);
+        vm.warp(end + 1 days);
+        vm.prank(alice);
+        vm.expectRevert(bytes("Rewards not funded"));
+        p.unstake();
+        _fund(p, 75_000e6);
+        vm.prank(alice);
+        assertEq(p.unstake(), 37_500e6);
+        usdcToken.approve(address(p), 1);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardsAlreadyFunded.selector, 75_000e6, end));
+        p.addRewards(1);
+        vm.prank(bob);
+        assertEq(p.unstake(), 37_500e6);
+        assertEq(usdcToken.balanceOf(address(p)), 0);
+    }
 
     function test_AddRewards_PullsFromTheOwnerAndAddsUp() public {
         vm.expectRevert(bytes("Amount must be > 0"));

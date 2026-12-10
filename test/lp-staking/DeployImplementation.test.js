@@ -774,6 +774,48 @@ describe("deploy-implementation.js", function () {
       );
     });
 
+    // Review fix of 2026-12-10: Road to Mainnet Staking needs NEW proxies. A staking contract is
+    // refused when it is not on the reward revision or when it holds stakes.
+    async function freshStakingPool() {
+      const now = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+      const impl = await (await ethers.getContractFactory("WeightedStakingPoolV3", deployer)).deploy();
+      const init = impl.interface.encodeFunctionData("initialize", [
+        deployer.address,
+        assetAddr,
+        usdcAddr,
+        now,
+        now + 90n * 86400n,
+        voucherSigner.address,
+        "0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a",
+      ]);
+      const proxy = await (await ethers.getContractFactory("LPProxy", deployer)).deploy(await impl.getAddress(), init);
+      return ethers.getContractAt("WeightedStakingPoolV3", await proxy.getAddress(), deployer);
+    }
+
+    it("refuses the staking contract kind on a proxy that is not on the reward revision", async function () {
+      // The LP vault stands in for an earlier implementation: it has no rewardToken().
+      await expect(
+        deployImplementation({ kind: "WeightedStakingPoolV3", proxyAddress: vaultAddr, deployer, quiet: true })
+      ).to.be.rejectedWith(/does not answer rewardToken\(\).*NEW proxies/s);
+    });
+
+    it("refuses the staking contract kind on a proxy that holds stakes", async function () {
+      const stakingPool = await freshStakingPool();
+      const { refuseStakingPoolUpgrade } = require("../../scripts/deploy-implementation");
+      await refuseStakingPoolUpgrade(await stakingPool.getAddress()); // empty: allowed
+      await (await stakingPool.setMigrator(deployer.address)).wait();
+      await (await assetToken.connect(deployer).approve(await stakingPool.getAddress(), TOKENS(1))).wait();
+      await (await stakingPool.stakeFor(alice.address, TOKENS(1))).wait();
+      await expect(
+        deployImplementation({
+          kind: "WeightedStakingPoolV3",
+          proxyAddress: await stakingPool.getAddress(),
+          deployer,
+          quiet: true,
+        })
+      ).to.be.rejectedWith(/holds stakes \(totalStaked\(\) = 1000000000000000000\).*NEW proxies/s);
+    });
+
     it("refuses a proxy with no code", async function () {
       await expect(
         deployImplementation({

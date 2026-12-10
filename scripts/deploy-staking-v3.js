@@ -72,6 +72,9 @@ const lpTimelock = require("./lp-timelock");
 // RESUMES: every kind already recorded for the chain (with code at its address) is reused and
 // printed as "recorded" instead of being deployed again, and every wiring step and batch call is
 // skipped when its effect is already on chain. To deploy afresh, remove the four entries first.
+// A recorded staking contract is reused only when it already runs Road to Mainnet Staking with this
+// run's V3_REWARD_TOKEN and V3_PENALTY_RECEIVER (`checkRecordedPool`); an older one stops the run:
+// Road to Mainnet Staking is deployed on NEW proxies, never by upgrading a staking contract in place.
 // A recorded `TransitionReceiver` is reused only when its immutable `migrator()` is the migrator of
 // this run; a receiver bound to another migrator stops the run (remove its entry to deploy a new one).
 //
@@ -285,12 +288,57 @@ async function recordedProxy(chainId, kind) {
   return { address: hre.ethers.getAddress(address), recorded: true };
 }
 
+const POOL_REWARD_ABI = [
+  "function rewardToken() view returns (address)",
+  "function penaltyReceiver() view returns (address)",
+];
+
+/**
+ * The resume path of the staking contract (review fix of 2026-12-10): a staking contract recorded
+ * for the chain is reused ONLY when it already runs Road to Mainnet Staking with this run's reward
+ * token and penalty receiver. An older contract (the minimal pool, no `rewardToken()` /
+ * `penaltyReceiver()`, or a zero reward token) is never reused: Road to Mainnet Staking needs NEW
+ * proxies, so the run stops and names the entry to remove.
+ */
+async function checkRecordedPool(address, config) {
+  const pool = new hre.ethers.Contract(address, POOL_REWARD_ABI, hre.ethers.provider);
+  const remove =
+    `Road to Mainnet Staking needs a NEW staking contract: remove the ${POOL_KIND} entry (and the three ` +
+    "other v3 entries) from deployments.json to deploy a fresh set.";
+  let rewardToken;
+  let penaltyReceiver;
+  try {
+    rewardToken = hre.ethers.getAddress(await pool.rewardToken());
+    penaltyReceiver = hre.ethers.getAddress(await pool.penaltyReceiver());
+  } catch (error) {
+    throw new Error(
+      `The recorded ${POOL_KIND} ${address} does not answer rewardToken() / penaltyReceiver(): it runs an ` +
+        `earlier implementation without the reward pool. ${remove}`
+    );
+  }
+  if (rewardToken === hre.ethers.ZeroAddress) {
+    throw new Error(
+      `The recorded ${POOL_KIND} ${address} has no reward token (rewardToken() is zero): it was not ` +
+        `deployed as Road to Mainnet Staking. ${remove}`
+    );
+  }
+  if (!sameAddress(rewardToken, config.rewardToken) || !sameAddress(penaltyReceiver, config.penaltyReceiver)) {
+    throw new Error(
+      `The recorded ${POOL_KIND} ${address} has the reward token ${rewardToken} and the penalty receiver ` +
+        `${penaltyReceiver}, not this run's ${config.rewardToken} and ${config.penaltyReceiver} (both are ` +
+        `fixed at its initialization). Run with those values, or ${remove.charAt(0).toLowerCase()}${remove.slice(1)}`
+    );
+  }
+}
+
 /**
  * Steps 2-4. Each proxy is recorded as soon as it exists; a kind already recorded is reused.
  * @returns {{pool, bonusVault, migrator}} `deployProxyPair` results, or `{address, recorded}`
  */
 async function deployContracts({ chainId, deployer, config }) {
-  const pool = (await recordedProxy(chainId, POOL_KIND)) || (await deployPool({ chainId, deployer, config }));
+  const recordedPool = await recordedProxy(chainId, POOL_KIND);
+  if (recordedPool) await checkRecordedPool(recordedPool.address, config);
+  const pool = recordedPool || (await deployPool({ chainId, deployer, config }));
   const bonusVault =
     (await recordedProxy(chainId, BONUS_KIND)) || (await deployBonusVault({ chainId, deployer, config, pool }));
   const migrator =
@@ -619,6 +667,10 @@ async function main() {
   const config = readConfig(chainId);
   const now = (await hre.ethers.provider.getBlock("latest")).timestamp;
   if (config.endEpoch <= now) throw new Error(`V3_END_EPOCH (${config.endEpoch}) is already in the past`);
+  // A recorded staking contract is checked BEFORE anything is printed, so this run's reward token and
+  // penalty receiver are never shown as if they applied to an older contract it would reuse.
+  const recordedPoolAddress = pools.registryAddress(chainId, POOL_KIND);
+  if (recordedPoolAddress) await checkRecordedPool(hre.ethers.getAddress(recordedPoolAddress), config);
 
   console.log("Deploying the staking v3 campaign...");
   console.log(`Network:            chain ${chainId}`);
@@ -689,6 +741,7 @@ module.exports = {
   RECEIVER_KIND,
   readConfig,
   recordedProxy,
+  checkRecordedPool,
   checkMarket,
   deployContracts,
   deployReceiver,

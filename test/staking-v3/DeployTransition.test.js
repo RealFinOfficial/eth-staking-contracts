@@ -123,7 +123,7 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
 
     const carolUsdc = await w.usdc.balanceOf(w.carol.address);
     if (carolUsdc > 0n) await (await w.usdc.connect(w.carol).transfer(w.owner.address, carolUsdc)).wait();
-    const short = await buildAddRewards({ poolAddress: result.addresses.pool, wholeAmount: "75000" });
+    const short = await buildAddRewards({ poolAddress: result.addresses.pool, timelockAddress: w.carol.address, wholeAmount: "75000" });
     expect(short.amount).to.equal(75_000n * 10n ** 6n);
     expect(short.timelock).to.equal(w.carol.address);
     expect(short.warnings.join(" ")).to.match(/less than 75000/);
@@ -132,11 +132,33 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       `addRewards@${result.addresses.pool}`,
     ]);
     await (await w.usdc.connect(w.owner).transfer(w.carol.address, short.amount)).wait();
-    const funded = await buildAddRewards({ poolAddress: result.addresses.pool, wholeAmount: "75000" });
+    const funded = await buildAddRewards({ poolAddress: result.addresses.pool, timelockAddress: w.carol.address, wholeAmount: "75000" });
     expect(funded.warnings).to.have.length(0);
     for (const c of funded.batch.calls) await (await w.carol.sendTransaction({ to: c.target, data: c.data })).wait();
     expect(await pool.totalRewards()).to.equal(75_000n * 10n ** 6n);
     expect(await w.usdc.balanceOf(result.addresses.pool)).to.equal(75_000n * 10n ** 6n);
+
+    // Review fixes of 2026-12-10: the owner must be the recorded timelock, with no pending handover,
+    // and after the end only the first funding is possible.
+    const poolAddress = result.addresses.pool;
+    await expect(buildAddRewards({ poolAddress, timelockAddress: w.bob.address, wholeAmount: "1" })).to.be.rejectedWith(
+      /owned by .*not by the timelock/
+    );
+    await expect(buildAddRewards({ poolAddress, timelockAddress: undefined, wholeAmount: "1" })).to.be.rejectedWith(
+      /V3_TIMELOCK/
+    );
+    await (await pool.connect(w.carol).transferOwnership(w.bob.address)).wait();
+    await expect(buildAddRewards({ poolAddress, timelockAddress: w.carol.address, wholeAmount: "1" })).to.be.rejectedWith(
+      /pending owner/
+    );
+    await (await pool.connect(w.carol).transferOwnership(ethers.ZeroAddress)).wait();
+    const before = await buildAddRewards({ poolAddress, timelockAddress: w.carol.address, wholeAmount: "1" });
+    expect(before.batch.calls).to.have.length(2, "a second funding before the end is allowed");
+    await ethers.provider.send("evm_setNextBlockTimestamp", [config.endEpoch]);
+    await ethers.provider.send("evm_mine", []);
+    await expect(buildAddRewards({ poolAddress, timelockAddress: w.carol.address, wholeAmount: "1" })).to.be.rejectedWith(
+      /only the first funding is accepted/
+    );
   });
 
   it("the add-rewards batch is approve then addRewards, and refuses a zero amount", async function () {
@@ -193,6 +215,33 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
     await expect(script.deployStakingV3({ config, deployer: w.owner })).to.be.rejectedWith(
       new RegExp(`TransitionReceiver ${first.addresses.receiver}.*migrator ${first.addresses.migrator}`)
     );
+  });
+
+  // Review fix of 2026-12-10: a recorded staking contract is reused only when it runs Road to Mainnet
+  // Staking with this run's reward token and penalty receiver; anything else stops the run.
+  it("a rerun reuses a recorded staking contract only with the same reward token and penalty receiver", async function () {
+    const first = await script.deployStakingV3({ config, deployer: w.owner });
+    const again = await script.deployContracts({ chainId: 31337, deployer: w.owner, config });
+    expect(again.pool.address).to.equal(first.addresses.pool, "the same values: reused");
+    await expect(
+      script.deployContracts({ chainId: 31337, deployer: w.owner, config: { ...config, penaltyReceiver: w.alice.address } })
+    ).to.be.rejectedWith(new RegExp(`${first.addresses.pool} has the reward token .*not this run's.*NEW staking contract`, "s"));
+    await expect(
+      script.deployContracts({ chainId: 31337, deployer: w.owner, config: { ...config, rewardToken: w.alice.address } })
+    ).to.be.rejectedWith(/not this run's/);
+  });
+
+  it("a rerun refuses a recorded staking contract that is not on the reward revision", async function () {
+    const registry = path.join(scratch, "deployments.json");
+    // The world's LP vault stands in for an earlier staking contract: no rewardToken().
+    fs.writeFileSync(
+      registry,
+      JSON.stringify({ 31337: { WeightedStakingPoolV3: { address: config.lpVault } } }, null, 2)
+    );
+    await expect(script.deployStakingV3({ config, deployer: w.owner })).to.be.rejectedWith(
+      /does not answer rewardToken\(\) \/ penaltyReceiver\(\).*NEW staking contract/s
+    );
+    await expect(script.checkRecordedPool(config.lpVault, config)).to.be.rejectedWith(/earlier implementation/);
   });
 
   it("a migrator unlinked with setTransitionReceiver(0) is relinked with setTransitionReceiver", async function () {

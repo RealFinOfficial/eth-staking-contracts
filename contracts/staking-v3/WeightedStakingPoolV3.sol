@@ -256,6 +256,9 @@ contract WeightedStakingPoolV3 is
     error BonusVaultLocked(address current, uint256 endEpoch);
     /// @dev {recoverERC20} of the staking token above the surplus (`balance - totalStaked`).
     error SurplusExceeded(uint256 requested, uint256 available);
+    /// @dev {addRewards} at or after `endEpoch` while the reward pool already holds `totalRewards`:
+    ///      after the end only the first funding is possible.
+    error RewardsAlreadyFunded(uint256 totalRewards, uint256 endEpoch);
 
     // ──────────────────────── Constructor / initializer ────────
 
@@ -558,9 +561,17 @@ contract WeightedStakingPoolV3 is
     }
 
     /// @notice Fund the reward pool: `amount` of the reward token pulled from the caller (the owner).
+    ///         Before `endEpoch` any number of fundings add up. At and after the end only the FIRST
+    ///         funding is accepted ({RewardsAlreadyFunded} otherwise): a rescue for a late funding,
+    ///         made before anyone could unstake (`unstake` needs a funded pool), so every wallet
+    ///         shares the whole pool; a later top-up would be split unfairly between the wallets that
+    ///         already left and those that did not.
     function addRewards(uint256 amount) external onlyOwner {
         require(amount > 0, "Amount must be > 0");
         PoolStorage storage $ = _poolStorage();
+        if (block.timestamp >= $.endEpoch && $.totalRewards > 0) {
+            revert RewardsAlreadyFunded($.totalRewards, $.endEpoch);
+        }
         $.rewardToken.safeTransferFrom(msg.sender, address(this), amount);
         $.totalRewards += amount;
         emit RewardsAdded(amount, $.totalRewards);

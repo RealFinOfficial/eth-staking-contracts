@@ -249,23 +249,22 @@ const actions = {
   // and forfeits the weight and the bonus in the rate; `withdrawn` carries forfeitedWeight and penalty.
   async withdraw(ctx) {
     const c = ctx.wallets.C.address;
-    const before = {
-      reserved: (await ctx.bonus.reservedOf(c))[0],
-      total: await ctx.bonus.totalReserved(),
-      bonusInRate: (await ctx.poolV3.stakeInfo(c)).bonus,
-      weight: await ctx.poolV3.getUserWeight(c),
-      penaltyPct: await ctx.poolV3.getCurrentPenaltyPct(),
-    };
+    const reward = await hasRewardViews(ctx);
+    const before = { reserved: (await ctx.bonus.reservedOf(c))[0], total: await ctx.bonus.totalReserved() };
+    if (reward) {
+      before.bonusInRate = (await ctx.poolV3.stakeInfo(c)).bonus;
+      before.weight = await ctx.poolV3.getUserWeight(c);
+      before.penaltyPct = await ctx.poolV3.getCurrentPenaltyPct();
+    }
     const receipt = await send(ctx, "C", "poolV3.withdraw(1 tREAL)", (s, o) =>
       ctx.poolV3.connect(s).withdraw(E.parseUnits("1", 18), o)
     );
     const forfeited = parse(ctx.bonus, receipt, "BonusForfeited");
-    const after = {
-      reserved: (await ctx.bonus.reservedOf(c))[0],
-      total: await ctx.bonus.totalReserved(),
-      bonusInRate: (await ctx.poolV3.stakeInfo(c)).bonus,
-      weight: await ctx.poolV3.getUserWeight(c),
-    };
+    const after = { reserved: (await ctx.bonus.reservedOf(c))[0], total: await ctx.bonus.totalReserved() };
+    if (reward) {
+      after.bonusInRate = (await ctx.poolV3.stakeInfo(c)).bonus;
+      after.weight = await ctx.poolV3.getUserWeight(c);
+    }
     ctx.state.withdraw = { before, after, forfeited: forfeited ? forfeited.args[1].toString() : null, withdrawn: namedArgs(parse(ctx.poolV3, receipt, "Withdrawn")) };
     fs.writeFileSync(ctx.stateFile, json(ctx.state) + "\n");
     console.log(json(ctx.state.withdraw));
@@ -342,6 +341,7 @@ const actions = {
   },
 
   async status(ctx) {
+    const reward = await hasRewardViews(ctx);
     const out = {};
     for (const who of Object.keys(ctx.wallets)) {
       const user = ctx.wallets[who].address;
@@ -355,9 +355,13 @@ const actions = {
       out[who] = {
         address: user,
         v3Stake: (await ctx.poolV3.stakes(user)).toString(),
-        v3BonusInRate: (await ctx.poolV3.stakeInfo(user)).bonus.toString(),
-        v3Weight: (await ctx.poolV3.getUserWeight(user)).toString(),
-        v3PendingReward: (await ctx.poolV3.getPendingReward(user)).toString(),
+        ...(reward
+          ? {
+              v3BonusInRate: (await ctx.poolV3.stakeInfo(user)).bonus.toString(),
+              v3Weight: (await ctx.poolV3.getUserWeight(user)).toString(),
+              v3PendingReward: (await ctx.poolV3.getPendingReward(user)).toString(),
+            }
+          : {}),
         reservedOf: reserved.toString(),
         unlockAt: unlockAt.toString(),
         lp,
@@ -367,9 +371,11 @@ const actions = {
         tUSDC: (await ctx.usdc.balanceOf(user)).toString(),
       };
     }
-    out.v3TotalRewards = (await ctx.poolV3.totalRewards()).toString();
-    out.v3TotalEffectiveWeight = (await ctx.poolV3.getTotalEffectiveWeight()).toString();
-    out.v3PenaltyPctNow = (await ctx.poolV3.getCurrentPenaltyPct()).toString();
+    if (reward) {
+      out.v3TotalRewards = (await ctx.poolV3.totalRewards()).toString();
+      out.v3TotalEffectiveWeight = (await ctx.poolV3.getTotalEffectiveWeight()).toString();
+      out.v3PenaltyPctNow = (await ctx.poolV3.getCurrentPenaltyPct()).toString();
+    }
     out.totalReserved = (await ctx.bonus.totalReserved()).toString();
     out.totalLpReserved = (await ctx.bonus.totalLpReserved()).toString();
     out.bonusVaultBalance = (await ctx.asset.balanceOf(await ctx.bonus.getAddress())).toString();
@@ -380,6 +386,23 @@ const actions = {
     fs.writeFileSync(ctx.stateFile, json(ctx.state) + "\n");
   },
 };
+
+/**
+ * Whether the staking contract runs the reward revision of Road to Mainnet Staking (2026-12-10):
+ * probed ONCE per run with `rewardToken()`. The recorded rehearsal sets run the earlier
+ * implementation, which has none of the reward views; for them the output stays as before.
+ */
+async function hasRewardViews(ctx) {
+  if (ctx.rewardViews === undefined) {
+    try {
+      await ctx.poolV3.rewardToken();
+      ctx.rewardViews = true;
+    } catch (error) {
+      ctx.rewardViews = false;
+    }
+  }
+  return ctx.rewardViews;
+}
 
 /** Tops a wallet up from A to 0.05 ETH, 20,000 tREAL and 2,000 tUSDC (each sent only when short). */
 async function fundWallet(ctx, who) {

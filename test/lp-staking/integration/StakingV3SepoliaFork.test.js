@@ -857,7 +857,11 @@ RUN("staking v3 transition on a Sepolia fork", function () {
     // add-rewards batch approves the pool and calls addRewards (scripts/v3-add-rewards-batch.js).
     const rewardPool = USDC(1_000);
     await (await usdc.transfer(await timelock.getAddress(), rewardPool)).wait();
-    const funding = await buildAddRewards({ poolAddress: await poolV3.getAddress(), wholeAmount: "1000" });
+    const funding = await buildAddRewards({
+      poolAddress: await poolV3.getAddress(),
+      timelockAddress: await timelock.getAddress(),
+      wholeAmount: "1000",
+    });
     expect(funding.warnings).to.have.length(0);
     const fb = funding.batch;
     await (await timelock.connect(multisig).getFunction("scheduleBatch")(
