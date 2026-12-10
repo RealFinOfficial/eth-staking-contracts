@@ -352,18 +352,21 @@ contract TransitionReceiver is Initializable, UUPSUpgradeable, Ownable2StepUpgra
     }
 
     /// @dev What one delivery may take: each token's balance at `at`, capped by what the voucher still
-    ///      allows (no USDC for route 3, nor for route 2 once its position exists).
+    ///      allows (no USDC for route 3; route 2 takes USDC also after its position exists, the
+    ///      top-up of 2026-12-10).
     function _deliverable(
         address holder,
         uint8 route,
         address receiving,
         ITransitionMigrator.DeliveryVoucher calldata voucher
     ) private view returns (uint256 assetIn, uint256 usdcIn) {
-        (, bool lpCreated,, uint256 principalDelivered, uint256 rewardDelivered,) =
+        (,,, uint256 principalDelivered, uint256 rewardDelivered,) =
             ITransitionMigrator(migrator).deliveryOf(holder);
         uint256 assetAllowed = voucher.assetLimit > principalDelivered ? voucher.assetLimit - principalDelivered : 0;
         uint256 usdcAllowed;
-        if (route == ROUTE_COMPOUND || (route == ROUTE_LP && !lpCreated)) {
+        // Routes 1 and 2 take USDC; route 2 also after its position exists (the top-up of
+        // 2026-12-10: a later delivery swaps it into $ASSET). Route 3 never.
+        if (route != ROUTE_RESTAKE) {
             usdcAllowed = voucher.usdcLimit > rewardDelivered ? voucher.usdcLimit - rewardDelivered : 0;
         }
         assetIn = _min(IERC20(asset).balanceOf(receiving), assetAllowed);

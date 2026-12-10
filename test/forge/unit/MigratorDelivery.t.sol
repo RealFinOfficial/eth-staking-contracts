@@ -701,25 +701,201 @@ contract MigratorDeliveryTest is TransitionHarness {
         assertEq(bonusVault.lpTokensOf(alice).length, 1, "exactly one position");
     }
 
-    function test_Lp_LaterUsdcIsNeverTaken() public {
-        _payUsdc(alice, R2, R);
-        _payAsset(alice, R2, P);
-        // The first delivery carries exactly its voucher's USDC; the eligible reward leaves room.
-        _deliver(alice, R2, _dvAt(alice, R2, 2 * P, 2 * R, 2 * P, R, block.timestamp - 1));
-        _payUsdc(alice, R2, 50e6);
-        _payAsset(alice, R2, 1e18);
-        _deliver(alice, R2, _dv(alice, R2, 2 * P, 2 * R));
-        assertEq(usdcToken.balanceOf(_at(alice, R2)), 50e6, "the USDC waits for release");
+    // ── The top-up (accepted 2026-12-10): a later delivery of route 2 may carry USDC ──
 
-        _fundReceiver(1e18, 1e6);
-        ITransitionMigrator.DeliveryVoucher memory vu = _dv(alice, R2, 2 * P, 2 * R);
+    uint256 internal constant TOP_USDC = 500e6;
+    uint256 internal constant TOP_ASSET = 1_000e18;
+
+    /// @dev The first delivery of route 2 as today: USDC exactly the reward (`usdcLimit` = R) builds
+    ///      the one position; the voucher's eligible amounts already leave room for the top-up.
+    function _firstLp(address holder) internal returns (ITransitionMigrator.DeliveryResult memory r) {
+        _payUsdc(holder, R2, R);
+        _payAsset(holder, R2, P);
+        r = _deliver(holder, R2, _dvAt(holder, R2, P + TOP_ASSET, R + TOP_USDC, P, R, block.timestamp - 1));
+        assertGt(r.lpTokenId, 0, "the first delivery builds the position");
+        (,,,, uint256 rd,) = migrator.deliveryOf(holder);
+        assertEq(rd, R, "exactly the reward went into the position");
+    }
+
+    /// @dev The second voucher raises both limits by the top-up (the backend's signed caps).
+    function _topUpVoucher(address holder, uint256 burnTime)
+        internal
+        view
+        returns (ITransitionMigrator.DeliveryVoucher memory)
+    {
+        return _dvAt(holder, R2, P + TOP_ASSET, R + TOP_USDC, P + TOP_ASSET, R + TOP_USDC, burnTime);
+    }
+
+    function test_TopUp_Lp_ALaterDeliverySwapsTheUsdcStakesAndReservesTenPercent() public {
+        _firstLp(alice);
+        uint256 staked0 = poolV3.stakes(alice);
+        (, uint256 bonus0,,) = poolV3.stakeInfo(alice);
+        uint256 reserved0 = _v3Reserved(alice);
+        _payUsdc(alice, R2, TOP_USDC);
+        _payAsset(alice, R2, TOP_ASSET);
+        uint256 burn = block.timestamp - 1;
+        ITransitionMigrator.DeliveryVoucher memory v = _topUpVoucher(alice, burn);
+
+        uint256 bought = TOP_USDC * 4e18 / 1e6; // the router mock: 4 $ASSET per USDC
+        uint256 valued = migrator.usdcInAsset(TOP_USDC);
+        uint256 bonus = (TOP_ASSET + (bought < valued ? bought : valued)) * 1000 / 10_000;
+        vm.expectCall(address(poolV3), abi.encodeCall(WeightedStakingPoolV3.recordBurnTime, (alice, burn)), 1);
+        vm.expectEmit(address(migrator));
+        emit StakingMigratorBase.TransitionDelivered(
+            alice, R2, 1, burn, TOP_ASSET, TOP_USDC, bought, TOP_ASSET + bought, 0, 0, bonus
+        );
+        vm.expectEmit(address(receiver));
+        emit TransitionReceiver.Delivered(
+            alice,
+            R2,
+            _at(alice, R2),
+            deliverer,
+            1,
+            burn,
+            TOP_ASSET,
+            TOP_USDC,
+            TOP_ASSET + bought,
+            0,
+            bonus,
+            P + TOP_ASSET,
+            R + TOP_USDC
+        );
+        ITransitionMigrator.DeliveryResult memory r = _deliver(alice, R2, v);
+
+        assertEq(r.assetBought, bought);
+        assertEq(r.staked, TOP_ASSET + bought);
+        assertEq(r.v3Bonus, bonus, "10 % of the delivered $ASSET and the bought part at most at its TWAP value");
+        assertEq(r.lpTokenId, 0, "no second position");
+        assertEq(r.lpBonus, 0);
+        assertEq(poolV3.stakes(alice), staked0 + TOP_ASSET + bought);
+        assertEq(_v3Reserved(alice), reserved0 + bonus);
+        (, uint256 bonus1,,) = poolV3.stakeInfo(alice);
+        assertEq(bonus1, bonus0 + bonus, "the bonus is credited into the staking contract");
+        assertEq(bonusVault.lpTokensOf(alice).length, 1, "exactly one position");
+        assertEq(usdcToken.balanceOf(_at(alice, R2)), 0);
+        (,,, uint256 pd, uint256 rd,) = migrator.deliveryOf(alice);
+        assertEq(pd, P + TOP_ASSET);
+        assertEq(rd, R + TOP_USDC);
+    }
+
+    /// @dev A USDC-only top-up, weighted from the time it was sent (the voucher's burn time).
+    function test_TopUp_Lp_AUsdcOnlyTopUpCountsFromItsSendTime() public {
+        vm.warp(v3Start + 5 days);
+        _firstLp(alice);
+        uint256 w0 = poolV3.getUserWeight(alice);
+        vm.warp(v3Start + 9 days);
+        _payUsdc(alice, R2, TOP_USDC);
+        ITransitionMigrator.DeliveryResult memory r =
+            _deliver(alice, R2, _dvAt(alice, R2, P + TOP_ASSET, R + TOP_USDC, P, R + TOP_USDC, v3Start + 6 days));
+        assertEq(r.staked, r.assetBought);
+        (uint256 amount, uint256 bonus,,) = poolV3.stakeInfo(alice);
+        uint256 rateBefore = amount + bonus - r.staked - r.v3Bonus;
+        assertEq(
+            poolV3.getUserWeight(alice),
+            w0 + rateBefore * 4 days + (r.staked + r.v3Bonus) * 3 days,
+            "the top-up counts from day 6, its send time"
+        );
+    }
+
+    /// @dev Sent at or after the bonus cutoff: staked, no bonus, the vault not called.
+    function test_TopUp_Lp_AfterTheCutoffStakesWithoutABonus() public {
+        _firstLp(alice);
+        uint256 cutoff = poolV3.bonusCutoff();
+        vm.warp(cutoff + 1 days);
+        uint256 reserved0 = _v3Reserved(alice);
+        _payUsdc(alice, R2, TOP_USDC);
+        _payAsset(alice, R2, TOP_ASSET);
+        vm.expectCall(address(bonusVault), abi.encodeWithSelector(V3BonusVault.reserve.selector), 0);
+        ITransitionMigrator.DeliveryResult memory r = _deliver(alice, R2, _topUpVoucher(alice, cutoff));
+        assertEq(r.v3Bonus, 0);
+        assertGt(r.staked, TOP_ASSET);
+        assertEq(_v3Reserved(alice), reserved0);
+    }
+
+    /// @dev The compound pause and the price guard stop a later delivery WITH USDC, never an
+    ///      $ASSET-only one; the caller's own higher minimum and the swap floor apply.
+    function test_TopUp_Lp_ThePauseThePriceGuardAndTheSwapFloorApplyToTheUsdc() public {
+        _firstLp(alice);
+        _payUsdc(alice, R2, TOP_USDC);
+        ITransitionMigrator.DeliveryVoucher memory v = _topUpVoucher(alice, block.timestamp - 1);
+        ITransitionMigrator.DeliveryLimits memory l = _limits();
+        migrator.pauseCompound();
+        vm.prank(deliverer);
+        vm.expectRevert(StakingMigratorBase.CompoundIsPaused.selector);
+        receiver.deliver(alice, R2, l, v);
+        migrator.unpauseCompound();
+
+        int24 far = _tk(PRICE_TICK) - int24(SWAP_DEVIATION_TICKS) - 1;
+        mathPool.setCurrentTick(far);
+        vm.prank(deliverer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TwapGuard.TwapDeviationTooHigh.selector, far, _tk(PRICE_TICK), int24(SWAP_DEVIATION_TICKS)
+            )
+        );
+        receiver.deliver(alice, R2, l, v);
+        mathPool.setCurrentTick(_tk(PRICE_TICK));
+
+        // The router fills 10 % below the TWAP value: under the 3 % floor, the swap reverts.
+        routerMock.setRate(address(usdcToken), address(asset), 36e17, 1e6);
+        vm.prank(deliverer);
+        vm.expectRevert();
+        receiver.deliver(alice, R2, l, v);
+        routerMock.setRate(address(usdcToken), address(asset), 4e18, 1e6);
+        // The caller's own minimum above the fill wins.
+        l.minAssetOut = TOP_USDC * 4e18 / 1e6 + 1;
+        vm.prank(deliverer);
+        vm.expectRevert();
+        receiver.deliver(alice, R2, l, v);
+        assertEq(usdcToken.balanceOf(_at(alice, R2)), TOP_USDC, "the USDC waits at the address");
+
+        // An $ASSET-only later part is neither paused nor guarded.
+        migrator.pauseCompound();
+        mathPool.setCurrentTick(far);
+        _fundReceiver(TOP_ASSET, 0);
+        ITransitionMigrator.DeliveryVoucher memory va = _topUpVoucher(alice, block.timestamp - 1);
+        l = _limits();
+        vm.prank(address(receiver));
+        ITransitionMigrator.DeliveryResult memory r = migrator.moveToLpFor(alice, TOP_ASSET, 0, l, va);
+        assertEq(r.staked, TOP_ASSET);
+        assertEq(r.assetBought, 0);
+    }
+
+    /// @dev The cumulative limits stay: USDC above the voucher's `usdcLimit` reverts, a later part
+    ///      with neither token reverts `ZeroAmount`.
+    function test_TopUp_Lp_TheCumulativeLimitsStay() public {
+        _firstLp(alice);
+        _fundReceiver(0, TOP_USDC + 1);
+        ITransitionMigrator.DeliveryVoucher memory v = _topUpVoucher(alice, block.timestamp - 1);
         ITransitionMigrator.DeliveryLimits memory l = _limits();
         vm.startPrank(address(receiver));
-        vm.expectRevert(StakingMigratorBase.UsdcNotAccepted.selector);
-        migrator.moveToLpFor(alice, 1e18, 1e6, l, vu);
+        vm.expectRevert(
+            abi.encodeWithSelector(StakingMigratorBase.RewardExceedsEligible.selector, R + TOP_USDC + 1, R + TOP_USDC)
+        );
+        migrator.moveToLpFor(alice, 0, TOP_USDC + 1, l, v);
         vm.expectRevert(StakingMigratorBase.ZeroAmount.selector);
-        migrator.moveToLpFor(alice, 0, 0, l, vu);
+        migrator.moveToLpFor(alice, 0, 0, l, v);
         vm.stopPrank();
+    }
+
+    /// @dev The receiver offers the top-up USDC to route 2 after its position, up to the voucher.
+    function test_TopUp_Lp_TheReceiverOffersTheUsdcAfterThePosition() public {
+        _firstLp(alice);
+        _payUsdc(alice, R2, TOP_USDC + 7);
+        ITransitionMigrator.DeliveryResult memory r = _deliver(alice, R2, _topUpVoucher(alice, block.timestamp - 1));
+        assertEq(r.assetBought, TOP_USDC * 4e18 / 1e6, "exactly the voucher's room is taken");
+        assertEq(usdcToken.balanceOf(_at(alice, R2)), 7, "the rest waits for release");
+    }
+
+    /// @dev Route 3 still never takes USDC: the receiver leaves it at the address.
+    function test_TopUp_RouteThreeStillRefusesUsdc() public {
+        _payAsset(alice, R3, P);
+        _payUsdc(alice, R3, TOP_USDC);
+        ITransitionMigrator.DeliveryResult memory r =
+            _deliver(alice, R3, _dvAt(alice, R3, P, TOP_USDC, P, TOP_USDC, block.timestamp - 1));
+        assertEq(r.staked, P);
+        assertEq(r.assetBought, 0);
+        assertEq(usdcToken.balanceOf(_at(alice, R3)), TOP_USDC, "the USDC waits for release");
     }
 
     /// @dev Review finding 1: a stranger's stray USDC at the route-2 address must not become the one

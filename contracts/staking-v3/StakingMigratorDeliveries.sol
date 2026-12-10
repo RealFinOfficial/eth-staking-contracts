@@ -76,15 +76,21 @@ contract StakingMigratorDeliveries is StakingMigratorBase {
     /**
      * @notice Route 2 for a transition holder. The first delivery mints ONE position on {lpRange}
      *         from the whole USDC and the matching $ASSET, stakes it in the LP vault for `holder`,
-     *         stakes the other $ASSET in v3 and refunds the USDC dust to `holder`; every later
-     *         delivery stakes $ASSET in v3 only. The {transitionReceiver} only.
+     *         stakes the other $ASSET in v3 and refunds the USDC dust to `holder`. Every later
+     *         delivery stakes in v3 only: its $ASSET, and since the top-up of 2026-12-10 the $ASSET
+     *         bought with its USDC (the swap of {compoundFor}), with the route's rate on the bonus
+     *         base of {compoundFor}. The {transitionReceiver} only.
      * @dev First delivery: both amounts above zero, the USDC exactly the voucher's `usdcLimit` (less
      *      reverts {UsdcBelowVoucher}, more reverts {RewardExceedsEligible}; route 2 takes USDC only
      *      once, so a stray unit of USDC that reached the receiving address before the holder's own
      *      USDC can never become the position's whole USDC), the compound pause, the TWAP guard, and
      *      at least the matching $ASSET of the whole USDC at the pool's current price
-     *      ({MatchingAssetNotArrived} otherwise). Later: no USDC ({UsdcNotAccepted}), $ASSET above
-     *      zero, no pause check and no call to the Uniswap v3 pool.
+     *      ({MatchingAssetNotArrived} otherwise). Later (the top-up, 2026-12-10): any of the two
+     *      above zero ({ZeroAmount}); with USDC the compound pause and the TWAP guard apply and the
+     *      swap's minimum is `max(limits.minAssetOut, usdcInAsset(usdcAmount) * (10,000 -
+     *      swapLimitBps) / 10,000)`, exactly as in {compoundFor}; without USDC there is no swap, no
+     *      pause check and no call to the Uniswap v3 pool. The USDC total stays bounded by the
+     *      voucher's `usdcLimit` ({RewardExceedsEligible}), which the backend raises by the top-up.
      */
     function moveToLpFor(
         address holder,
@@ -104,8 +110,8 @@ contract StakingMigratorDeliveries is StakingMigratorBase {
             uint256 needed = _matchingAsset(usdcAmount);
             if (assetAmount < needed) revert MatchingAssetNotArrived(needed, assetAmount);
         } else {
-            if (usdcAmount != 0) revert UsdcNotAccepted();
-            if (assetAmount == 0) revert ZeroAmount();
+            if (assetAmount == 0 && usdcAmount == 0) revert ZeroAmount();
+            if (usdcAmount > 0 && _migratorStorage().compoundPaused) revert CompoundIsPaused();
         }
         _useDelivery(holder, ROUTE_LP, assetAmount, usdcAmount, v, d);
         _pullFromReceiver(assetAmount, usdcAmount);
@@ -121,8 +127,7 @@ contract StakingMigratorDeliveries is StakingMigratorBase {
             d.lpTokenId = r.lpTokenId;
             _settleLp(holder, usdcAmount, assetAmount, bonusOpen, r);
         } else {
-            r.staked = assetAmount;
-            r.v3Bonus = _stakeTopUp(holder, assetAmount, _migratorStorage().lpBps, ROUTE_LP, bonusOpen);
+            _stakeLaterLp(holder, assetAmount, usdcAmount, limits.minAssetOut, bonusOpen, r);
         }
         _emitDelivered(holder, ROUTE_LP, v, assetAmount, usdcAmount, r);
     }
@@ -241,6 +246,31 @@ contract StakingMigratorDeliveries is StakingMigratorBase {
         uint64 unlockAt = _stakeV3(holder, amount);
         if (bonusOpen) bonus = Math.mulDiv(amount, bps, BPS);
         _reserve(holder, bonus, unlockAt, route);
+    }
+
+    /// @dev A later delivery of route 2 (the top-up of 2026-12-10): the USDC, if any, is swapped
+    ///      under the floor of {compoundFor}; the bought and the delivered $ASSET are staked in v3 and
+    ///      `lpBps` of `assetAmount + min(bought, usdcInAsset(usdcAmount))` is reserved when the burn
+    ///      was before the cutoff. Writes `r.assetBought`, `r.staked`, `r.v3Bonus`.
+    function _stakeLaterLp(
+        address holder,
+        uint256 assetAmount,
+        uint256 usdcAmount,
+        uint256 minAssetOut,
+        bool bonusOpen,
+        ITransitionMigrator.DeliveryResult memory r
+    ) private {
+        MigratorStorage storage $ = _migratorStorage();
+        uint256 valued;
+        if (usdcAmount > 0) {
+            valued = usdcInAsset(usdcAmount);
+            uint256 floor = Math.mulDiv(valued, BPS - $.swapLimitBps, BPS);
+            r.assetBought = _swapUsdcForAsset(usdcAmount, Math.max(minAssetOut, floor));
+        }
+        r.staked = assetAmount + r.assetBought;
+        uint64 unlockAt = _stakeV3(holder, r.staked);
+        if (bonusOpen) r.v3Bonus = Math.mulDiv(assetAmount + Math.min(r.assetBought, valued), $.lpBps, BPS);
+        _reserve(holder, r.v3Bonus, unlockAt, ROUTE_LP);
     }
 
     /// @dev The $ASSET the position on {lpRange} takes together with the whole `usdcAmount` at the

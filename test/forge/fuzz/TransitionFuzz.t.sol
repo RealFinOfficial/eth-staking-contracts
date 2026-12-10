@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 import {TransitionHarness} from "../utils/TransitionHarness.sol";
 import {StakingMigratorBase} from "../../../contracts/staking-v3/StakingMigratorBase.sol";
 import {ITransitionMigrator} from "../../../contracts/staking-v3/interfaces/ITransition.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /**
  * @notice Fuzzed properties of the transition (spec 01 §9.9): the receiving address is the CREATE2
@@ -92,6 +93,55 @@ contract TransitionFuzzTest is TransitionHarness {
 
     /// @dev For any USDC amount the matching $ASSET is never below what the position takes, and a
     ///      delivery with exactly that much creates the position from (almost) all the USDC.
+    uint256 internal constant TOP_P = 20_000e18;
+    uint256 internal constant TOP_R = 1_000e6;
+
+    /// @dev The top-up of 2026-12-10: after the one position, a later route-2 delivery of any USDC
+    ///      and $ASSET within the voucher swaps the USDC, stakes both, reserves `lpBps` of the
+    ///      compound bonus base, credits the same bonus into the staking contract, and leaves what
+    ///      the voucher does not allow at the address.
+    function testFuzz_TopUp_LpLaterDeliveryStakesAndReservesTheRate(uint256 topUsdc, uint256 topAsset, uint256 extra)
+        public
+    {
+        topUsdc = bound(topUsdc, 0, 100_000e6);
+        topAsset = bound(topAsset, 0, 100_000e18);
+        extra = bound(extra, 0, 1_000e6);
+        vm.assume(topUsdc + topAsset > 0);
+        _payUsdc(alice, R2, TOP_R);
+        _payAsset(alice, R2, TOP_P);
+        _deliver(alice, R2, _dvAt(alice, R2, TOP_P + topAsset, TOP_R + topUsdc, TOP_P, TOP_R, block.timestamp - 1));
+        uint256 staked0 = poolV3.stakes(alice);
+        (uint256 reserved0,) = bonusVault.reservedOf(alice);
+
+        if (topUsdc + extra > 0) _payUsdc(alice, R2, topUsdc + extra);
+        if (topAsset > 0) _payAsset(alice, R2, topAsset);
+        ITransitionMigrator.DeliveryResult memory r = _deliver(
+            alice,
+            R2,
+            _dvAt(alice, R2, TOP_P + topAsset, TOP_R + topUsdc, TOP_P + topAsset, TOP_R + topUsdc, block.timestamp - 1)
+        );
+        _checkTopUp(r, topUsdc, topAsset, staked0, reserved0);
+        assertEq(usdcToken.balanceOf(_at(alice, R2)), extra, "beyond the voucher the USDC waits");
+    }
+
+    function _checkTopUp(
+        ITransitionMigrator.DeliveryResult memory r,
+        uint256 topUsdc,
+        uint256 topAsset,
+        uint256 staked0,
+        uint256 reserved0
+    ) internal view {
+        assertEq(r.assetBought, topUsdc * 4e18 / 1e6, "the router mock: 4 $ASSET per USDC");
+        assertEq(r.staked, topAsset + r.assetBought);
+        uint256 valued = migrator.usdcInAsset(topUsdc);
+        assertEq(r.v3Bonus, Math.mulDiv(topAsset + Math.min(r.assetBought, valued), 1000, 10_000));
+        assertEq(poolV3.stakes(alice), staked0 + r.staked);
+        (uint256 reserved1,) = bonusVault.reservedOf(alice);
+        assertEq(reserved1, reserved0 + r.v3Bonus);
+        (, uint256 inRate,,) = poolV3.stakeInfo(alice);
+        assertEq(inRate, reserved1, "the rate's bonus is the reservation");
+    }
+
     function testFuzz_MatchingAssetIsWhatThePositionTakes(uint256 usdcAmount) public {
         usdcAmount = bound(usdcAmount, 1e6, 1_000_000e6);
         uint256 probe = _assetNeededFor(usdcAmount);

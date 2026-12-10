@@ -128,7 +128,7 @@ contract TransitionHandler is Test {
         Pre memory pre;
         pre.idx = (h % 3) * 3 + route - 1;
         pre.staked0 = poolV3.stakes(holder);
-        (,,, pre.p0, pre.r0,) = migrator.deliveryOf(holder);
+        (, pre.lp0,, pre.p0, pre.r0,) = migrator.deliveryOf(holder);
         vm.prank(byHolder ? holder : deliverer);
         try receiver.deliver(holder, route, l, v) {
             _afterDeliver(b, holder, pre, v);
@@ -162,7 +162,11 @@ contract TransitionHandler is Test {
         uint256 p0;
         uint256 r0;
         uint256 staked0;
+        bool lp0;
     }
+
+    /// @dev Later route-2 deliveries that took USDC (the top-up of 2026-12-10).
+    uint256 public lpUsdcTopUps;
 
     function _afterDeliver(Snap memory b, address holder, Pre memory pre, ITransitionMigrator.DeliveryVoucher memory v)
         internal
@@ -170,6 +174,7 @@ contract TransitionHandler is Test {
         (,,, uint256 p1, uint256 r1,) = migrator.deliveryOf(holder);
         _check(b, _snap(), pre.idx, p1 - pre.p0, r1 - pre.r0);
         if (poolV3.stakes(holder) < pre.staked0) illegalDecrease = true;
+        if (v.route == 2 && pre.lp0 && r1 > pre.r0) ++lpUsdcTopUps;
         lastAssetLimit[holder] = v.assetLimit;
         lastUsdcLimit[holder] = v.usdcLimit;
         ++deliveries;
@@ -287,6 +292,17 @@ contract TransitionInvariantsTest is TransitionHarness {
             assertLe(r, handler.lastUsdcLimit(hs[i]));
             assertLe(handler.lastAssetLimit(hs[i]), 50_000e18);
             assertLe(handler.lastUsdcLimit(hs[i]), 2_000e6);
+        }
+    }
+
+    /// @dev Road to Mainnet Staking (2026-12-10), the top-up included: the bonus each holder has in
+    ///      the staking contract's rate is exactly its v3 reservation in the bonus vault.
+    function invariant_ThePoolBonusIsTheVaultReservation() public view {
+        address[3] memory hs = [alice, bob, carol];
+        for (uint256 i = 0; i < 3; ++i) {
+            (, uint256 bonus,,) = poolV3.stakeInfo(hs[i]);
+            (uint256 reserved,) = bonusVault.reservedOf(hs[i]);
+            assertEq(bonus, reserved);
         }
     }
 

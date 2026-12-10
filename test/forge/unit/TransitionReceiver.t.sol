@@ -706,7 +706,9 @@ contract TransitionReceiverIsolatedTest is Test {
         assertEq(scripted.lastUsdc(), 50);
     }
 
-    function test_Deliver_RouteTwoHandsUsdcOnlyBeforeThePositionExists() public {
+    /// @dev The top-up (2026-12-10): route 2 is handed USDC also after its position exists, up to
+    ///      what the voucher still allows; the rest waits for release.
+    function test_Deliver_RouteTwoHandsUsdcAlsoAfterThePositionExists() public {
         _fund(2, 100, 50);
         vm.prank(deliverer);
         receiver.deliver(holder, 2, _l(), _v(2, 1000, 1000));
@@ -718,8 +720,14 @@ contract TransitionReceiverIsolatedTest is Test {
         vm.prank(deliverer);
         receiver.deliver(holder, 2, _l(), _v(2, 1000, 1000));
         assertEq(scripted.lastAsset(), 30);
-        assertEq(scripted.lastUsdc(), 0, "no USDC once the position exists");
-        assertEq(usdcToken.balanceOf(receiver.receivingAddressOf(holder, 2)), 20, "the USDC waits for release");
+        assertEq(scripted.lastUsdc(), 20, "the top-up USDC after the position");
+
+        scripted.setRecord(2, true, 130, 1000, 2);
+        _fund(2, 0, 7);
+        vm.prank(deliverer);
+        vm.expectRevert(abi.encodeWithSelector(TransitionReceiver.NothingToDeliver.selector, holder, uint8(2)));
+        receiver.deliver(holder, 2, _l(), _v(2, 130, 1000));
+        assertEq(usdcToken.balanceOf(receiver.receivingAddressOf(holder, 2)), 7, "beyond the voucher it waits");
     }
 
     function test_Deliver_RouteThreeNeverHandsUsdc() public {
