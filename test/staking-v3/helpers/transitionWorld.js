@@ -15,6 +15,8 @@ const MATH_FEE = 100;
 const PRICE_TICK = -290188;
 const V3_DURATION = 90 * 86400;
 const FAR = 10n ** 12n;
+/** The early-withdrawal penalty receiver of the v3 pool (the earlier campaign's PENALTY_RECEIVER). */
+const PENALTY_RECEIVER = "0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a";
 
 const DELIVERY_TYPES = {
   DeliveryVoucher: [
@@ -72,7 +74,13 @@ async function deployWorld() {
   );
   const now = BigInt((await ethers.provider.getBlock("latest")).timestamp);
   const v3End = now + BigInt(V3_DURATION);
-  const poolV3 = await deployProxy("WeightedStakingPoolV3", [], [owner.address, assetAddr, now, v3End, signer.address], owner);
+  // Road to Mainnet Staking (2026-12-10): USDC reward token, the earlier campaign's penalty receiver.
+  const poolV3 = await deployProxy(
+    "WeightedStakingPoolV3",
+    [],
+    [owner.address, assetAddr, usdcAddr, now, v3End, signer.address, PENALTY_RECEIVER],
+    owner
+  );
   const bonusVault = await deployProxy(
     "V3BonusVault",
     [],
@@ -195,4 +203,4 @@ function sqrtAtTick(tick) {
   return (ratio >> 32n) + (ratio % (1n << 32n) === 0n ? 0n : 1n);
 }
 
-module.exports = { deployWorld, deployProxy, DELIVERY_TYPES, PRICE_TICK, MATH_FEE, FAR };
+module.exports = { deployWorld, deployProxy, DELIVERY_TYPES, PRICE_TICK, MATH_FEE, FAR, PENALTY_RECEIVER };

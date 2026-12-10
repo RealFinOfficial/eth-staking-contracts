@@ -18,10 +18,13 @@ const lpTimelock = require("./lp-timelock");
 //
 //   1. config and the on-chain checks: the LP vault's pool pair must be exactly {V3_ASSET, V3_USDC},
 //      the activation must be before the end, the end in the future
-//   2. `WeightedStakingPoolV3` + `LPProxy`, `initialize(deployer, $ASSET, activation, end,
-//      stakeSigner)` — the minimal pool of 2026-11-10: it holds the $ASSET principal for the
-//      window and pays it back; no weight, no USDC reward. `stakeSigner` signs the backend's
-//      `StakeVoucher(address user,uint256 nonce,uint256 deadline)` for a direct `stake`
+//   2. `WeightedStakingPoolV3` + `LPProxy`, `initialize(deployer, $ASSET, rewardToken, activation,
+//      end, stakeSigner, penaltyReceiver)` — Road to Mainnet Staking (2026-12-10): it holds the
+//      $ASSET principal for the window, splits the USDC reward pool by (principal + loyalty bonus)
+//      x time, and sends the early-withdrawal penalty (50 % falling to 5 %) to `penaltyReceiver`.
+//      `stakeSigner` signs the backend's `StakeVoucher(address user,uint256 nonce,uint256 deadline)`
+//      for a direct `stake`. The reward pool is funded after the batch, by the timelock
+//      (`addRewards`, see scripts/v3-add-rewards-batch.js)
 //   3. `V3BonusVault` + `LPProxy`, `initialize(deployer, $ASSET, migrator = 0, pool, lpVault)` —
 //      no cap on what the reservations may owe (owner's decision of 2026-11-12)
 //   4. `StakingMigrator(lpVault, USDC, $ASSET)` + `LPProxy`, `initialize(deployer, pool, bonusVault,
@@ -60,7 +63,9 @@ const lpTimelock = require("./lp-timelock");
 //        LPStakingVault.setStakeOperator(migrator, true)
 //   7. the operator's steps after the batch: fund the bonus vault with $ASSET any time before the
 //      end (`V3BonusVault.fund`), and `StakingMigrator.unpauseCompound()` once the pool has the
-//      liquidity routes 1 and 2 need (the vault's operator)
+//      liquidity routes 1 and 2 need (the vault's operator). The USDC reward pool goes in through
+//      the timelock: `scripts/v3-add-rewards-batch.js` writes the batch (USDC transfer to the
+//      timelock first, then approve + `addRewards` as the timelock)
 //
 // The four proxies are recorded in deployments.json (kinds `WeightedStakingPoolV3`,
 // `V3BonusVault`, `StakingMigrator`, `TransitionReceiver`) as each one exists, so a failed run loses no address. A run
@@ -75,6 +80,8 @@ const lpTimelock = require("./lp-timelock");
 //   V3_ACTIVATION_EPOCH       required, unix seconds: start of the v3 active period
 //   V3_END_EPOCH              required, unix seconds: end of the v3 period = the bonus unlock time
 //   V3_STAKE_SIGNER           required: the v3 pool's StakeVoucher signer (a backend key)
+//   V3_PENALTY_RECEIVER       required: the receiver of the early-withdrawal penalty (in $ASSET)
+//   V3_REWARD_TOKEN           the reward pool's token; default V3_USDC
 //   V3_MIGRATOR_SIGNER        the TransitionVoucher signer; defaults to V3_STAKE_SIGNER
 //   V3_ASSET / V3_USDC        default: the LPZapper entry's `asset` / `usdc` in deployments.json
 //   V3_LP_VAULT               default: the LPStakingVault entry
@@ -96,7 +103,7 @@ const lpTimelock = require("./lp-timelock");
 //   V3_BATCH_FILE             where to write the timelock batch; default a file in the OS temp dir
 //   CONFIRM=yes               required on mainnet
 //
-//     V3_ACTIVATION_EPOCH=… V3_END_EPOCH=… V3_STAKE_SIGNER=0x… \
+//     V3_ACTIVATION_EPOCH=… V3_END_EPOCH=… V3_STAKE_SIGNER=0x… V3_PENALTY_RECEIVER=0x… \
 //       npx hardhat run scripts/deploy-staking-v3.js --network sepolia
 
 const POOL_KIND = lpTimelock.V3_POOL_KIND;
@@ -163,13 +170,16 @@ function readConfig(chainId) {
   const registry = pools.readRegistry()[String(chainId)] || {};
   const zapper = registry.LPZapper || {};
   const stakeSigner = readAddress("V3_STAKE_SIGNER");
+  const usdc = readAddress("V3_USDC", zapper.usdc);
   const config = {
     activationEpoch: readInteger("V3_ACTIVATION_EPOCH"),
     endEpoch: readInteger("V3_END_EPOCH"),
     stakeSigner,
     migratorSigner: readAddress("V3_MIGRATOR_SIGNER", stakeSigner),
+    penaltyReceiver: readAddress("V3_PENALTY_RECEIVER"),
     asset: readAddress("V3_ASSET", zapper.asset),
-    usdc: readAddress("V3_USDC", zapper.usdc),
+    usdc,
+    rewardToken: readAddress("V3_REWARD_TOKEN", usdc),
     lpVault: readAddress("V3_LP_VAULT", registry.LPStakingVault && registry.LPStakingVault.address),
     timelock: readAddress("V3_TIMELOCK", registry.TimelockController && registry.TimelockController.address),
     twapWindow: readInteger("V3_TWAP_WINDOW", 300),
@@ -189,6 +199,9 @@ function readConfig(chainId) {
   };
   if (config.endEpoch <= config.activationEpoch) {
     throw new Error(`V3_END_EPOCH (${config.endEpoch}) must be after V3_ACTIVATION_EPOCH (${config.activationEpoch})`);
+  }
+  if (sameAddress(config.rewardToken, config.asset)) {
+    throw new Error(`V3_REWARD_TOKEN (${config.rewardToken}) must not be the staking token V3_ASSET`);
   }
   return config;
 }
@@ -335,9 +348,11 @@ async function deployPool({ chainId, deployer, config }) {
     [
       deployer.address,
       config.asset,
+      config.rewardToken,
       config.activationEpoch,
       config.endEpoch,
       config.stakeSigner,
+      config.penaltyReceiver,
     ],
     deployer
   );
@@ -347,9 +362,11 @@ async function deployPool({ chainId, deployer, config }) {
     implementation: pool.impl.address,
     implementationTx: pool.impl.tx.hash,
     stakingToken: config.asset,
+    rewardToken: config.rewardToken,
     activationEpoch: config.activationEpoch,
     endEpoch: config.endEpoch,
     signer: config.stakeSigner,
+    penaltyReceiver: config.penaltyReceiver,
     owner: deployer.address,
   });
   return pool;
@@ -612,6 +629,8 @@ async function main() {
   console.log(`Activation:         ${config.activationEpoch} (${pools.epochToIso(config.activationEpoch)})`);
   console.log(`End (bonus unlock): ${config.endEpoch} (${pools.epochToIso(config.endEpoch)})`);
   console.log(`Stake signer:       ${config.stakeSigner}`);
+  console.log(`Reward token:       ${config.rewardToken} (the reward pool goes in after the batch, through the timelock)`);
+  console.log(`Penalty receiver:   ${config.penaltyReceiver}`);
   console.log(`Migrator signer:    ${config.migratorSigner}`);
   console.log(`Swap guard:         ${config.twapWindow} s / ${config.maxDeviationTicks} ticks`);
   console.log(`Valuation window:   ${config.valuationWindow} s`);
@@ -655,6 +674,8 @@ async function main() {
       `  1. fund the bonus vault with $ASSET before the end: V3BonusVault(${addresses.bonusVault}).fund(amount)\n` +
       `  2. once the pool has the liquidity routes 1 and 2 need: StakingMigrator(${addresses.migrator}).unpauseCompound()\n` +
       "     (the LP vault's operator; route 3 is open from the batch onwards)\n" +
+      "  2b. the USDC reward pool, through the timelock (the pool's owner): V3_POOL=" + addresses.pool + " \\\n" +
+      "     V3_REWARD_AMOUNT=<units> npx hardhat run scripts/v3-add-rewards-batch.js, then schedule and execute the batch\n" +
       "  3. for every BonusListenerFailed(tokenId) the LP vault emits, the backend raises the alert\n" +
       "     lp.vault.bonus_listener_failed; the operator (or anyone) then sends, from any wallet,\n" +
       `     V3BonusVault(${addresses.bonusVault}).reconcileLp(tokenId) (before or after the unlock)`

@@ -18,7 +18,9 @@ const stakeCommands = require("./lib/stake-rehearsal");
 //
 // Every route call carries `deadline == 0` permits (the test tokens have no EIP-2612), so each
 // wallet approves the migrator first. Roles: A compound, B moveToLp (+ rebalance), C claimRestake
-// (+ an early withdraw of 1 tREAL). Refuses mainnet.
+// (+ an early withdraw of 1 tREAL: since 2026-12-10 it pays the penalty and forfeits the weight and
+// the bonus in the rate; `status` shows each wallet's bonus in the rate, weight and pending USDC
+// reward of Road to Mainnet Staking). Refuses mainnet.
 //
 // D proves the owner-set hook gas (audit notes item 20) after the vault upgrade of 2026-11-10: a
 // fresh LP reservation rebalanced, so the listener's `onRebalance` writes a NEW row. D never stakes
@@ -243,13 +245,27 @@ const actions = {
     }
   },
 
+  // Road to Mainnet Staking (2026-12-10): the withdrawal pays the penalty to the penalty receiver
+  // and forfeits the weight and the bonus in the rate; `withdrawn` carries forfeitedWeight and penalty.
   async withdraw(ctx) {
-    const before = { reserved: (await ctx.bonus.reservedOf(ctx.wallets.C.address))[0], total: await ctx.bonus.totalReserved() };
+    const c = ctx.wallets.C.address;
+    const before = {
+      reserved: (await ctx.bonus.reservedOf(c))[0],
+      total: await ctx.bonus.totalReserved(),
+      bonusInRate: (await ctx.poolV3.stakeInfo(c)).bonus,
+      weight: await ctx.poolV3.getUserWeight(c),
+      penaltyPct: await ctx.poolV3.getCurrentPenaltyPct(),
+    };
     const receipt = await send(ctx, "C", "poolV3.withdraw(1 tREAL)", (s, o) =>
       ctx.poolV3.connect(s).withdraw(E.parseUnits("1", 18), o)
     );
     const forfeited = parse(ctx.bonus, receipt, "BonusForfeited");
-    const after = { reserved: (await ctx.bonus.reservedOf(ctx.wallets.C.address))[0], total: await ctx.bonus.totalReserved() };
+    const after = {
+      reserved: (await ctx.bonus.reservedOf(c))[0],
+      total: await ctx.bonus.totalReserved(),
+      bonusInRate: (await ctx.poolV3.stakeInfo(c)).bonus,
+      weight: await ctx.poolV3.getUserWeight(c),
+    };
     ctx.state.withdraw = { before, after, forfeited: forfeited ? forfeited.args[1].toString() : null, withdrawn: namedArgs(parse(ctx.poolV3, receipt, "Withdrawn")) };
     fs.writeFileSync(ctx.stateFile, json(ctx.state) + "\n");
     console.log(json(ctx.state.withdraw));
@@ -339,6 +355,9 @@ const actions = {
       out[who] = {
         address: user,
         v3Stake: (await ctx.poolV3.stakes(user)).toString(),
+        v3BonusInRate: (await ctx.poolV3.stakeInfo(user)).bonus.toString(),
+        v3Weight: (await ctx.poolV3.getUserWeight(user)).toString(),
+        v3PendingReward: (await ctx.poolV3.getPendingReward(user)).toString(),
         reservedOf: reserved.toString(),
         unlockAt: unlockAt.toString(),
         lp,
@@ -348,6 +367,9 @@ const actions = {
         tUSDC: (await ctx.usdc.balanceOf(user)).toString(),
       };
     }
+    out.v3TotalRewards = (await ctx.poolV3.totalRewards()).toString();
+    out.v3TotalEffectiveWeight = (await ctx.poolV3.getTotalEffectiveWeight()).toString();
+    out.v3PenaltyPctNow = (await ctx.poolV3.getCurrentPenaltyPct()).toString();
     out.totalReserved = (await ctx.bonus.totalReserved()).toString();
     out.totalLpReserved = (await ctx.bonus.totalLpReserved()).toString();
     out.bonusVaultBalance = (await ctx.asset.balanceOf(await ctx.bonus.getAddress())).toString();

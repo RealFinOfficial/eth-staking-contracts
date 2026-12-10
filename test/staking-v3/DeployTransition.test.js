@@ -9,7 +9,9 @@ const os = require("os");
 const path = require("path");
 const { expect } = require("chai");
 const { ethers } = require("hardhat");
-const { deployWorld, deployProxy } = require("./helpers/transitionWorld");
+const { deployWorld, deployProxy, PENALTY_RECEIVER } = require("./helpers/transitionWorld");
+const { addRewardsOps, buildAddRewards } = require("../../scripts/v3-add-rewards-batch");
+const lpTimelock = require("../../scripts/lp-timelock");
 
 const TRACKED_REGISTRY = path.join(__dirname, "..", "..", "deployments.json");
 
@@ -46,8 +48,10 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       endEpoch: Number(now + 60n + 90n * 86400n),
       stakeSigner: w.signer.address,
       migratorSigner: w.signer.address,
+      penaltyReceiver: PENALTY_RECEIVER,
       asset: await w.asset.getAddress(),
       usdc: await w.usdc.getAddress(),
+      rewardToken: await w.usdc.getAddress(),
       lpVault: await w.vault.getAddress(),
       timelock: w.carol.address, // a plain account stands in for the timelock
       twapWindow: 300,
@@ -106,6 +110,41 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
     // A second run finds nothing left for the receiver.
     const again = await script.timelockOps({ addresses: result.addresses, lpVault: config.lpVault, timelock: config.timelock });
     expect(again).to.have.length(0);
+
+    // Road to Mainnet Staking (2026-12-10): the pool was initialized with the reward token and the
+    // penalty receiver, and the timelock funds the reward pool with the add-rewards batch.
+    const pool = await ethers.getContractAt("WeightedStakingPoolV3", result.addresses.pool);
+    expect(await pool.rewardToken()).to.equal(config.rewardToken);
+    expect(await pool.penaltyReceiver()).to.equal(PENALTY_RECEIVER);
+    const recordedPool = JSON.parse(fs.readFileSync(path.join(scratch, "deployments.json"), "utf8"))["31337"]
+      .WeightedStakingPoolV3;
+    expect(recordedPool.rewardToken).to.equal(config.rewardToken);
+    expect(recordedPool.penaltyReceiver).to.equal(PENALTY_RECEIVER);
+
+    const carolUsdc = await w.usdc.balanceOf(w.carol.address);
+    if (carolUsdc > 0n) await (await w.usdc.connect(w.carol).transfer(w.owner.address, carolUsdc)).wait();
+    const short = await buildAddRewards({ poolAddress: result.addresses.pool, wholeAmount: "75000" });
+    expect(short.amount).to.equal(75_000n * 10n ** 6n);
+    expect(short.timelock).to.equal(w.carol.address);
+    expect(short.warnings.join(" ")).to.match(/less than 75000/);
+    expect(short.batch.calls.map((c) => `${c.fn}@${c.target}`)).to.deep.equal([
+      `approve@${config.rewardToken}`,
+      `addRewards@${result.addresses.pool}`,
+    ]);
+    await (await w.usdc.connect(w.owner).transfer(w.carol.address, short.amount)).wait();
+    const funded = await buildAddRewards({ poolAddress: result.addresses.pool, wholeAmount: "75000" });
+    expect(funded.warnings).to.have.length(0);
+    for (const c of funded.batch.calls) await (await w.carol.sendTransaction({ to: c.target, data: c.data })).wait();
+    expect(await pool.totalRewards()).to.equal(75_000n * 10n ** 6n);
+    expect(await w.usdc.balanceOf(result.addresses.pool)).to.equal(75_000n * 10n ** 6n);
+  });
+
+  it("the add-rewards batch is approve then addRewards, and refuses a zero amount", async function () {
+    const ops = addRewardsOps({ pool: w.alice.address, rewardToken: w.bob.address, amount: 5n });
+    expect(ops.map((o) => o.fn)).to.deep.equal(["approve", "addRewards"]);
+    expect(ops[0].args).to.deep.equal([w.alice.address, "5"]);
+    expect(lpTimelock.buildBatch(ops, "v3-add-rewards").calls).to.have.length(2);
+    expect(() => addRewardsOps({ pool: w.alice.address, rewardToken: w.bob.address, amount: 0n })).to.throw(/above zero/);
   });
 
   it("a live migrator without the transition gets upgradeToAndCall(impl, initializeTransition(receiver))", async function () {
@@ -193,7 +232,7 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
     expect(link[0].args).to.deep.equal([addresses.receiver]);
   });
 
-  it("reads V3_TRANSITION_DELIVERER and V3_MIGRATOR_IMPLEMENTATION, zero deliverer by default", function () {
+  it("reads V3_PENALTY_RECEIVER (required), V3_REWARD_TOKEN (default V3_USDC), V3_TRANSITION_DELIVERER and V3_MIGRATOR_IMPLEMENTATION", function () {
     const env = { ...process.env };
     try {
       Object.assign(process.env, {
@@ -207,6 +246,15 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       });
       delete process.env.V3_TRANSITION_DELIVERER;
       delete process.env.V3_MIGRATOR_IMPLEMENTATION;
+      delete process.env.V3_PENALTY_RECEIVER;
+      delete process.env.V3_REWARD_TOKEN;
+      expect(() => script.readConfig(31337)).to.throw(/V3_PENALTY_RECEIVER/);
+      process.env.V3_PENALTY_RECEIVER = PENALTY_RECEIVER;
+      expect(script.readConfig(31337).rewardToken).to.equal(config.usdc, "the reward token defaults to V3_USDC");
+      expect(script.readConfig(31337).penaltyReceiver).to.equal(PENALTY_RECEIVER);
+      process.env.V3_REWARD_TOKEN = config.asset;
+      expect(() => script.readConfig(31337)).to.throw(/must not be the staking token/);
+      process.env.V3_REWARD_TOKEN = config.usdc;
       expect(script.readConfig(31337).deliverer).to.equal(ethers.ZeroAddress);
       expect(script.readConfig(31337).migratorImplementation).to.equal(null);
       process.env.V3_TRANSITION_DELIVERER = w.deliverer.address;

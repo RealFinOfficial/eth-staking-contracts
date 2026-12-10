@@ -34,14 +34,15 @@
  *  11. a direct v3 stake with the backend's `StakeVoucher` (no weight) reserves its new-stake bonus
  *      (route 4, 2026-11-12; the full 5 %, before the 30-day cutoff of 2026-11-17); the replay is
  *      rejected;
- *      carol withdraws from v3 early: the principal back in full (no penalty in v3) and her whole
- *      v3 reservation forfeited
+ *      carol withdraws from v3 early: the penalty (50 % falling to 5 %) goes to the penalty
+ *      receiver, and her whole v3 reservation and the bonus in her rate are forfeited (2026-12-10)
  *  12. after the end: an unfunded claim reverts, a funded one pays; bob unstakes his LP after the
  *      unlock (settled) and claims it; frank re-ranges after the unlock (settled under the old id)
  *      and claims it; henry's dead record is forfeited (not settled) by his after-unlock unstake;
  *      ivan's after-unlock unstake with the listener down is MISSED-AFTER: it pays and
- *      `reconcileLp` settles it; erin's stale record pays nothing and `reconcileLp` forfeits it; the v3 exit
- *      is `unstake` (the principal; the minimal pool pays no reward) and `emergencyUnstake`
+ *      `reconcileLp` settles it; erin's stale record pays nothing and `reconcileLp` forfeits it; the
+ *      timelock funds the USDC reward pool with the add-rewards batch before the end; the v3 exit
+ *      is `unstake` (the principal and the wallet's share of the reward) and `emergencyUnstake`
  *
  * Skip vs fail: the fork phase may skip ONLY when no endpoint could be reached and none was
  * configured (SEPOLIA_RPC_URL / INFURA_API_KEY). Everything after the fork fails, never skips.
@@ -62,6 +63,9 @@ const profiles = require("../helpers/profiles");
 const uni = require("../helpers/uniswap");
 const { redactRpc, redactRpcText } = require("../helpers/redact");
 const lpTimelock = require("../../../scripts/lp-timelock");
+const { buildAddRewards } = require("../../../scripts/v3-add-rewards-batch");
+/** The v3 pool's early-withdrawal penalty receiver (the earlier campaign's PENALTY_RECEIVER). */
+const PENALTY_RECEIVER = "0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a";
 
 const P = profiles.resolveProfile();
 const RUN = P.name === "sepolia" ? describe : describe.skip;
@@ -366,8 +370,10 @@ RUN("staking v3 transition on a Sepolia fork", function () {
       endEpoch: Number(start + 3600n + 30n * 86400n),
       stakeSigner: backendSigner.address,
       migratorSigner: backendSigner.address,
+      penaltyReceiver: PENALTY_RECEIVER,
       asset: assetAddr,
       usdc: P.usdc.address,
+      rewardToken: P.usdc.address,
       lpVault: await vault.getAddress(),
       timelock: await timelock.getAddress(),
       twapWindow: 300,
@@ -815,13 +821,12 @@ RUN("staking v3 transition on a Sepolia fork", function () {
     await expect(poolV3.connect(deployer).stake(amount, past, expired)).to.be.revertedWith("Signature expired");
   });
 
-  it("carol withdraws from v3 before the end: the principal in full, her whole v3 reservation forfeited", async function () {
-    // v2's penalty receiver: v3 has no principal penalty (decision of 2026-11-10) and never pays it.
-    const V2_PENALTY_RECEIVER = "0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a";
+  it("carol withdraws before the end: the penalty to the receiver, her bonus and its weight forfeited", async function () {
     const owed = (await bonusVault.reservedOf(carol.address))[0];
     expect(owed).to.be.greaterThan(0n);
+    expect((await poolV3.stakeInfo(carol.address)).bonus).to.equal(owed, "the bonus is in her rate");
     const carolBefore = await asset.balanceOf(carol.address);
-    const receiverBefore = await asset.balanceOf(V2_PENALTY_RECEIVER);
+    const receiverBefore = await asset.balanceOf(PENALTY_RECEIVER);
     const stakedBefore = await poolV3.stakes(carol.address);
     const tx = poolV3.connect(carol).withdraw(ASSET(1));
     await expect(tx).to.emit(bonusVault, "BonusForfeited").withArgs(carol.address, owed);
@@ -831,14 +836,39 @@ RUN("staking v3 transition on a Sepolia fork", function () {
       .find((e) => e && e.name === "Withdrawn");
     expect(withdrawn.args.user).to.equal(carol.address);
     expect(withdrawn.args.amount).to.equal(ASSET(1));
-    expect((await asset.balanceOf(carol.address)) - carolBefore).to.equal(ASSET(1), "the principal in full");
-    expect(await asset.balanceOf(V2_PENALTY_RECEIVER)).to.equal(receiverBefore, "nothing to a penalty receiver");
+    // The straight line: 50 % at the activation to 5 % at the end, zero before the activation.
+    const at = BigInt((await ethers.provider.getBlock(receipt.blockNumber)).timestamp);
+    const activation = await poolV3.activationEpoch();
+    const end = await poolV3.endEpoch();
+    const duration = end - activation;
+    const expected = at < activation ? 0n : (ASSET(1) * (4500n * (end - at) + 500n * duration)) / (duration * 10_000n);
+    expect(withdrawn.args.penalty).to.equal(expected);
+    expect((await asset.balanceOf(carol.address)) - carolBefore).to.equal(ASSET(1) - expected);
+    expect((await asset.balanceOf(PENALTY_RECEIVER)) - receiverBefore).to.equal(expected);
     expect(await poolV3.stakes(carol.address)).to.equal(stakedBefore - ASSET(1));
+    expect((await poolV3.stakeInfo(carol.address)).bonus).to.equal(0n);
     expect((await bonusVault.reservedOf(carol.address))[0]).to.equal(0n);
   });
 
   it("after the end: unfunded claims revert, funded ones pay; settled LP records pay, a stale one does not", async function () {
     await expect(bonusVault.connect(alice).claim()).to.be.revertedWithCustomError(bonusVault, "NothingToClaim");
+
+    // The reward pool, through the timelock (the pool's owner): the USDC goes to the timelock, the
+    // add-rewards batch approves the pool and calls addRewards (scripts/v3-add-rewards-batch.js).
+    const rewardPool = USDC(1_000);
+    await (await usdc.transfer(await timelock.getAddress(), rewardPool)).wait();
+    const funding = await buildAddRewards({ poolAddress: await poolV3.getAddress(), wholeAmount: "1000" });
+    expect(funding.warnings).to.have.length(0);
+    const fb = funding.batch;
+    await (await timelock.connect(multisig).getFunction("scheduleBatch")(
+      fb.targets, fb.values, fb.payloads, fb.predecessor, fb.salt, 60
+    )).wait();
+    await advance(61);
+    await (await timelock.connect(multisig).getFunction("executeBatch")(
+      fb.targets, fb.values, fb.payloads, fb.predecessor, fb.salt
+    )).wait();
+    expect(await poolV3.totalRewards()).to.equal(rewardPool);
+
     await advance(3600 + 30 * 86400 + 10);
 
     const aliceDue = await bonusVault.claimable(alice.address);
@@ -920,19 +950,27 @@ RUN("staking v3 transition on a Sepolia fork", function () {
     );
     expect(await bonusVault.totalLpReserved()).to.equal(0n);
 
-    // The minimal pool pays no reward: `unstake` pays the principal, nothing in USDC.
+    // Road to Mainnet Staking: `unstake` pays the principal and alice's share of the USDC pool.
     const staked = await poolV3.stakes(alice.address);
     const usdcBefore = await usdc.balanceOf(alice.address);
+    const aliceWeight = await poolV3.getUserWeight(alice.address);
+    const total = await poolV3.getTotalEffectiveWeight();
+    const share = (rewardPool * aliceWeight) / total;
+    expect(share).to.be.greaterThan(0n);
+    expect(await poolV3.getPendingReward(alice.address)).to.equal(share);
     const unstaked = await (await poolV3.connect(alice).unstake()).wait();
     const ev = unstaked.logs.map((l) => { try { return poolV3.interface.parseLog(l); } catch { return null; } })
       .find((e) => e && e.name === "Unstaked");
     expect(ev.args.user).to.equal(alice.address);
     expect(ev.args.amount).to.equal(staked);
+    expect(ev.args.reward).to.equal(share);
+    expect(ev.args.userWeight).to.equal(aliceWeight);
+    expect(ev.args.totalEffectiveWeight).to.equal(total);
     expect(await asset.balanceOf(alice.address)).to.equal(staked + aliceDue);
-    expect(await usdc.balanceOf(alice.address)).to.equal(usdcBefore);
+    expect((await usdc.balanceOf(alice.address)) - usdcBefore).to.equal(share);
     expect(await poolV3.stakes(alice.address)).to.equal(0n);
 
-    // `emergencyUnstake` after the end: the direct staker's principal, under its own event.
+    // `emergencyUnstake` after the end: the direct staker's principal, no reward, under its own event.
     const direct = await poolV3.stakes(deployer.address);
     expect(direct).to.equal(ASSET(500));
     const deployerBefore = await asset.balanceOf(deployer.address);

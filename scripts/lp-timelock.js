@@ -221,6 +221,8 @@ const MIGRATOR_KIND = "StakingMigrator";
 /** The transition's receiving contract (spec 01 §9.3, 2026-11-20): a fourth v3 proxy. */
 const RECEIVER_KIND = "TransitionReceiver";
 const V3_KINDS = [V3_POOL_KIND, V3_BONUS_KIND, MIGRATOR_KIND, RECEIVER_KIND];
+/** The v3 pool's reward token (USDC) as a batch target: only its `approve`, for `addRewards`. */
+const REWARD_TOKEN_KIND = "RewardToken";
 
 const OWNER_TIER = {
   acceptOwnership: {
@@ -289,6 +291,28 @@ const OWNER_TIER = {
     note:
       "the v3 pool's StakeVoucher signer (a direct stake). The StakingMigrator's voucher signer is operator-tier " +
       "(sent directly by the vault's operator), like the RewardsDistributor's",
+  },
+  addRewards: {
+    signature: "function addRewards(uint256 amount)",
+    kinds: [V3_POOL_KIND],
+    note:
+      "Road to Mainnet Staking (2026-12-10): pulls `amount` of the pool's reward token (USDC) from " +
+      "the timelock into the reward pool. The timelock must hold the USDC and approve the pool in the " +
+      "same batch, first (scripts/v3-add-rewards-batch.js writes both calls)",
+  },
+  recoverExcessRewards: {
+    signature: "function recoverExcessRewards()",
+    kinds: [V3_POOL_KIND],
+    note:
+      "after the pool's end: the reward token above what the wallets still staked are owed, or the " +
+      "whole balance once no principal is left, to the owner (the timelock)",
+  },
+  approve: {
+    signature: "function approve(address spender, uint256 amount)",
+    kinds: [REWARD_TOKEN_KIND],
+    note:
+      "the timelock's own allowance of a token it holds; used only for the v3 pool's addRewards, " +
+      "which pulls the reward token from the timelock",
   },
   setPool: {
     signature: "function setPool(address pool_)",
@@ -1866,6 +1890,7 @@ module.exports = {
   MIGRATOR_KIND,
   RECEIVER_KIND,
   V3_KINDS,
+  REWARD_TOKEN_KIND,
   OWNER_TIER,
   OWNER_TIER_INTERFACE,
   TIMELOCK_INTERFACE,
