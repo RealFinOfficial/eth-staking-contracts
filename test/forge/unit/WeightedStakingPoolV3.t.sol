@@ -1375,7 +1375,7 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
     ///      stakingToken 0, rewardToken 1, activationEpoch 2, endEpoch 3, poolDuration 4, signer 5,
     ///      totalStaked 6, totalWeightedStaked 7, totalAccumulatedWeight 8, totalForfeitedWeight 9,
     ///      globalLastUpdateTime 10, totalRewards 11, totalRewardsClaimed 12, totalPenalized 13,
-    ///      stakes 14 (StakeInfo: amount +0, bonus (was weight) +1, accumulatedWeight +2,
+    ///      stakes 14 (StakeInfo: amount +0, weight (holds the bonus) +1, accumulatedWeight +2,
     ///      lastUpdateTime +3), claimedRewards 15, nonces 16, migrator 17, bonusVault 18 (bytes
     ///      0..19) + rewardsWaived 18 (byte 20, never written), and the appended penaltyReceiver 19.
     function test_Storage_EveryMemberSitsInItsSlot() public {
@@ -1418,7 +1418,7 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(address(uint160(uint256(vm.load(address(p), _slot(19))))), PENALTY_RECEIVER, "penaltyReceiver");
     }
 
-    /// @dev `StakeInfo.bonus` is the member that was `weight` (+1 in the record).
+    /// @dev The bonus sits in the member `StakeInfo.weight` (+1 in the record), its old name kept.
     function test_Storage_TheBonusIsTheOldWeightMember() public {
         _stake(alice, AMOUNT);
         assertEq(uint256(vm.load(address(p), bytes32(uint256(_mapSlot(alice, 14)) + 1))), FULL);

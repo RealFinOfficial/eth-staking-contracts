@@ -72,7 +72,8 @@ import "./interfaces/IStakingV3.sol";
  *
  *  STORAGE. The ERC-7201 namespace keeps the v2-shaped layout of the Sepolia stack #6 proxy, and
  *  the reward, weight and penalty fields are written again under their old names and slots.
- *  `StakeInfo.weight` is renamed `bonus`. `penaltyReceiver` is appended at the end. The accounting
+ *  `StakeInfo.weight` holds the loyalty bonus (old name kept, see the struct). `penaltyReceiver` is
+ *  appended at the end. The accounting
  *  is only correct on a proxy that held no stake when this implementation was installed (a fresh
  *  deployment): the totals of a proxy upgraded with stakes in it would not include them.
  *
@@ -95,9 +96,12 @@ contract WeightedStakingPoolV3 is
     struct StakeInfo {
         /// The wallet's staked principal.
         uint256 amount;
-        /// The loyalty bonus that belongs to the stake: counts in the rate, paid by the bonus vault.
-        /// @custom:oz-renamed-from weight
-        uint256 bonus;
+        /// THE LOYALTY BONUS that belongs to the stake: counts in the rate, paid by the bonus vault.
+        /// It keeps the old member name `weight` (the db26a15 multiplier) on purpose: the upgrades
+        /// validator does not read a rename annotation on a member of a struct in a mapping, so a
+        /// renamed member fails the layout check of the recorded manifests. The views call it
+        /// `bonus` ({stakeInfo}, {StakeUpdated}).
+        uint256 weight;
         /// The wallet's weight (rate x seconds) up to `lastUpdateTime`, less what it forfeited.
         uint256 accumulatedWeight;
         /// The effective time of the wallet's last checkpoint.
@@ -431,7 +435,7 @@ contract WeightedStakingPoolV3 is
         require(info.amount > 0, "Nothing to withdraw");
         require(amount <= info.amount, "Amount exceeds stake");
 
-        uint256 bonus = info.bonus;
+        uint256 bonus = info.weight;
         uint256 leaving = amount + bonus;
         uint256 forfeitedWeight;
         uint256 penalty;
@@ -444,7 +448,7 @@ contract WeightedStakingPoolV3 is
         }
 
         info.amount -= amount;
-        info.bonus = 0;
+        info.weight = 0;
         $.totalStaked -= amount;
         $.totalWeightedStaked -= leaving;
         $.totalPenalized += penalty;
@@ -481,9 +485,9 @@ contract WeightedStakingPoolV3 is
         uint256 totalEffective = _totalEffectiveWeight();
         if (totalEffective > 0) reward = Math.mulDiv($.totalRewards, userWeight, totalEffective);
 
-        $.totalWeightedStaked -= amount + info.bonus;
+        $.totalWeightedStaked -= amount + info.weight;
         info.amount = 0;
-        info.bonus = 0;
+        info.weight = 0;
         info.accumulatedWeight = 0;
         $.totalStaked -= amount;
         $.totalRewardsClaimed += reward;
@@ -509,9 +513,9 @@ contract WeightedStakingPoolV3 is
 
         _updateGlobal();
 
-        $.totalWeightedStaked -= amount + info.bonus;
+        $.totalWeightedStaked -= amount + info.weight;
         info.amount = 0;
-        info.bonus = 0;
+        info.weight = 0;
         info.accumulatedWeight = 0;
         info.lastUpdateTime = 0;
         $.totalStaked -= amount;
@@ -707,7 +711,7 @@ contract WeightedStakingPoolV3 is
         returns (uint256 amount, uint256 bonus, uint256 accumulatedWeight, uint256 lastUpdateTime)
     {
         StakeInfo storage info = _poolStorage().stakes[user];
-        return (info.amount, info.bonus, info.accumulatedWeight, info.lastUpdateTime);
+        return (info.amount, info.weight, info.accumulatedWeight, info.lastUpdateTime);
     }
 
     function claimedRewards(address user) external view returns (uint256) {
@@ -724,7 +728,7 @@ contract WeightedStakingPoolV3 is
         StakeInfo storage info = _poolStorage().stakes[user];
         uint256 t = _effectiveTime();
         w = info.accumulatedWeight;
-        uint256 rate = info.amount + info.bonus;
+        uint256 rate = info.amount + info.weight;
         if (rate > 0 && t > info.lastUpdateTime) w += rate * (t - info.lastUpdateTime);
     }
 
@@ -779,7 +783,7 @@ contract WeightedStakingPoolV3 is
     function _updateUser(address user) private {
         StakeInfo storage info = _poolStorage().stakes[user];
         uint256 t = _effectiveTime();
-        uint256 rate = info.amount + info.bonus;
+        uint256 rate = info.amount + info.weight;
         if (rate > 0 && t > info.lastUpdateTime) {
             info.accumulatedWeight += rate * (t - info.lastUpdateTime);
         }
@@ -822,7 +826,7 @@ contract WeightedStakingPoolV3 is
     /// @dev After the checkpoint: `amount` of loyalty bonus into `user`'s rate.
     function _addBonus(address user, uint256 amount) private {
         PoolStorage storage $ = _poolStorage();
-        $.stakes[user].bonus += amount;
+        $.stakes[user].weight += amount;
         $.totalWeightedStaked += amount;
         emit BonusCredited(user, amount);
     }
@@ -859,7 +863,7 @@ contract WeightedStakingPoolV3 is
 
     function _emitStakeUpdated(address user) private {
         StakeInfo storage info = _poolStorage().stakes[user];
-        emit StakeUpdated(user, info.amount, info.bonus, info.accumulatedWeight, _effectiveTime());
+        emit StakeUpdated(user, info.amount, info.weight, info.accumulatedWeight, _effectiveTime());
     }
 
     function _emitGlobal() private {

@@ -1,10 +1,12 @@
 /**
- * Storage-layout pin for the minimal v3 pool (decision of 2026-11-10): the OpenZeppelin upgrades
- * validator grades the current `WeightedStakingPoolV3` as a legal successor of the implementation
- * live on Sepolia stack #6 before it (a verbatim copy, `WeightedStakingPoolV3WeightedMock`, commit
- * db26a15), offline, from the build info alone. A removed or renamed field of `PoolStorage` or
- * `StakeInfo` fails here before it can fail on the live proxy. The live-proxy check itself is
- * `scripts/validate-upgrade-safety.js --network sepolia`.
+ * Storage-layout pin for the v3 pool: the OpenZeppelin upgrades validator grades the current
+ * `WeightedStakingPoolV3` (Road to Mainnet Staking, 2026-12-10: the reward fields written again,
+ * `StakeInfo.weight` renamed `bonus` with `@custom:oz-renamed-from`, `penaltyReceiver` appended)
+ * as a legal successor of the implementation live on Sepolia stack #6 before the minimal pool (a
+ * verbatim copy, `WeightedStakingPoolV3WeightedMock`, commit db26a15) and of every layout of its
+ * namespace recorded in the committed manifests, offline, from the build info alone. The same for
+ * the `V3BonusVault`. A removed, moved or retyped field fails here before it can fail on a live
+ * proxy. The live-proxy check itself is `scripts/validate-upgrade-safety.js --network sepolia`.
  */
 const fs = require("fs");
 const os = require("os");
@@ -20,6 +22,20 @@ describe("WeightedStakingPoolV3 storage layout", function () {
     await upgrades.validateImplementation(Current, { kind: "uups" });
     await upgrades.validateUpgrade(Previous, Current, { kind: "uups" });
   });
+
+  // 2026-12-10: the pool's reused and appended fields, and the vault (no storage change), against
+  // every layout recorded for their namespaces (Sepolia stack #6 and the Fuji sets).
+  for (const [name, namespace] of [
+    ["WeightedStakingPoolV3", "erc7201:real.staking.storage.WeightedStakingPoolV3"],
+    ["V3BonusVault", "erc7201:real.staking.storage.V3BonusVault"],
+  ]) {
+    it(`${name} is a legal successor of every layout recorded in the committed manifests`, async function () {
+      const entry = CONTRACTS.find((c) => c.name === name);
+      const results = await checkRecordedLayouts([{ ...entry, namespace, recordedLayouts: true }]);
+      expect(results.length).to.be.at.least(2, "Sepolia and Fuji recorded layouts");
+      for (const r of results) expect(r.ok, r.line).to.equal(true);
+    });
+  }
 
   // The transition (spec 01 §9.4.2, 2026-11-20): the migrator's three appended fields must leave
   // every recorded layout of its namespace intact (half 3 of validate-upgrade-safety.js).
