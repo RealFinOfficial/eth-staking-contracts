@@ -670,6 +670,68 @@ contract MigratorDeliveryTest is TransitionHarness {
         _assertLpRecord(alice, r);
     }
 
+    /// @dev The OTHER token order than the main rung (the flipped rung: USDC is token0 by default,
+    ///      $ASSET is token0 under `LP_TOKEN_ORDER=usdc-first`), so both arms of `_matchingAsset` run in
+    ///      every token order without a fork (CI fix of 2026-12-10: in the asset-first job only the
+    ///      Fuji fork, which CI skips, ran the USDC-is-token0 arm). A first route-2 delivery below the
+    ///      matching $ASSET is refused with the exact need, the need delivered builds the position.
+    function test_Lp_TheOtherTokenOrderComputesTheMatchingAsset() public {
+        _deployFlippedRung();
+        TransitionReceiver r2 = _deployReceiver(flippedMigrator, address(this), deliverer);
+        flippedMigrator.initializeTransition(address(r2));
+        address at_ = r2.receivingAddressOf(alice, R2);
+        usdcToken.transfer(at_, R);
+        flippedAsset.transfer(at_, 1e18);
+
+        ITransitionMigrator.DeliveryVoucher memory v = _flippedVoucher(alice, P, R);
+        ITransitionMigrator.DeliveryLimits memory l = _limits();
+        uint256 needed;
+        vm.prank(deliverer);
+        try r2.deliver(alice, R2, l, v) {
+            revert("expected MatchingAssetNotArrived");
+        } catch (bytes memory err) {
+            bytes4 sel;
+            uint256 got;
+            assembly ("memory-safe") {
+                sel := mload(add(err, 32))
+                needed := mload(add(err, 36))
+                got := mload(add(err, 68))
+            }
+            assertEq(sel, StakingMigratorBase.MatchingAssetNotArrived.selector);
+            assertEq(got, 1e18);
+        }
+        // At $0.25 per $ASSET 1,000 USDC on the -50 % / +100 % band takes a few thousand $ASSET.
+        assertGt(needed, 1_000e18);
+        assertLt(needed, 8_000e18);
+
+        flippedAsset.transfer(at_, needed - 1e18);
+        vm.prank(deliverer);
+        ITransitionMigrator.DeliveryResult memory res = r2.deliver(alice, R2, l, v);
+        assertGt(res.lpTokenId, 0, "the position is built with exactly the matching $ASSET");
+        assertEq(flippedVault.stakerOf(res.lpTokenId), alice);
+        assertLe(res.assetToLp, needed);
+        assertEq(res.assetToLp + res.staked, needed);
+    }
+
+    function _flippedVoucher(address holder, uint256 principal, uint256 reward)
+        internal
+        view
+        returns (ITransitionMigrator.DeliveryVoucher memory v)
+    {
+        v.route = R2;
+        v.eligiblePrincipal = principal;
+        v.eligibleReward = reward;
+        v.assetLimit = principal;
+        v.usdcLimit = reward;
+        v.burnTime = block.timestamp - 1;
+        v.deadline = FAR_DEADLINE;
+        bytes32 digest = flippedMigrator.deliveryVoucherDigest(
+            holder, R2, principal, reward, principal, reward, v.burnTime, 0, v.deadline
+        );
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(migratorSignerPk, digest);
+        v.signature = abi.encodePacked(sr, ss, sv);
+    }
+
     function _assertLpRecord(address holder, ITransitionMigrator.DeliveryResult memory r) internal view {
         uint256 lpBonus = (r.assetToLp + migrator.usdcInAsset(r.usdcToLp)) * 1000 / 10_000;
         assertEq(r.lpBonus, lpBonus);
