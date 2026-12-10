@@ -800,6 +800,27 @@ describe("deploy-implementation.js", function () {
       ).to.be.rejectedWith(/does not answer rewardToken\(\).*NEW proxies/s);
     });
 
+    // Second security review of 2026-12-10: an EMPTY proxy on the earlier reward revision (the
+    // db26a15 code, `WeightedStakingPoolV3WeightedMock`) answers rewardToken() with USDC and holds no
+    // stake, but has no reward target and no penalty receiver: it is refused too.
+    it("refuses an empty staking contract on the earlier reward revision (no target, no penalty receiver)", async function () {
+      const now = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+      const impl = await (await ethers.getContractFactory("WeightedStakingPoolV3WeightedMock", deployer)).deploy();
+      const init = impl.interface.encodeFunctionData("initialize", [
+        deployer.address,
+        assetAddr,
+        usdcAddr,
+        now,
+        now + 90n * 86400n,
+        voucherSigner.address,
+        false,
+      ]);
+      const proxy = await (await ethers.getContractFactory("LPProxy", deployer)).deploy(await impl.getAddress(), init);
+      await expect(
+        deployImplementation({ kind: "WeightedStakingPoolV3", proxyAddress: await proxy.getAddress(), deployer, quiet: true })
+      ).to.be.rejectedWith(/does not answer rewardTarget\(\).*NEW proxies/s);
+    });
+
     it("refuses the staking contract kind on a proxy that holds stakes", async function () {
       const stakingPool = await freshStakingPool();
       const { refuseStakingPoolUpgrade } = require("../../scripts/deploy-implementation");

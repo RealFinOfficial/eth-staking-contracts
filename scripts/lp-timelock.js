@@ -175,6 +175,7 @@
 const fs = require("fs");
 const ethers = require("ethers");
 const { scanLogs } = require("./lib/logs");
+const stakingPoolGuard = require("./lib/staking-pool-guard");
 
 // ──────────────────────── the operations this script can build ────────────────────────
 
@@ -883,6 +884,22 @@ function buildBatch(ops, tag = "") {
 }
 
 /**
+ * Reviews of 2026-12-10: an `upgradeToAndCall` aimed at the staking contract recorded for the chain
+ * (`WeightedStakingPoolV3`) is refused, at schedule AND at execute, unless that contract already runs
+ * the current reward revision and holds no stake (stakes can arrive during the delay). Road to
+ * Mainnet Staking is deployed on NEW proxies (`scripts/lib/staking-pool-guard.js`).
+ */
+async function refuseStakingPoolUpgrades(pools, chainId, provider, calls) {
+  const recorded = pools.registryAddress(chainId, V3_POOL_KIND);
+  if (!recorded) return;
+  const pool = ethers.getAddress(recorded);
+  for (const call of calls) {
+    if (call.fn !== "upgradeToAndCall" || ethers.getAddress(call.target) !== pool) continue;
+    await stakingPoolGuard.refuseStakingPoolUpgrade(pool, provider);
+  }
+}
+
+/**
  * The one shape an `approve` may take in a batch (review fix of 2026-12-10): it is directly
  * followed by `addRewards(amount)` on its spender, with the same amount, so the timelock's allowance
  * is spent in the same transaction and nothing else can use it. Which spender and which token are
@@ -1030,6 +1047,7 @@ async function main() {
       process.env.TIMELOCK_SALT_TAG || ""
     );
     await refusePermanentRevocations(timelock, batch.calls);
+    await refuseStakingPoolUpgrades(pools, chainId, hre.ethers.provider, batch.calls);
 
     console.log(
       `\nBatch of ${batch.calls.length} call(s)` + (batch.tag ? ` [tag ${batch.tag}]` : "")
@@ -1109,6 +1127,7 @@ async function main() {
 
   printOperation(op);
   await refusePermanentRevocations(timelock, [op]);
+  await refuseStakingPoolUpgrades(pools, chainId, hre.ethers.provider, [op]);
 
   const signer = await pools.getSigner();
   const context = { pools, timelock, timelockAddress, chainId, minDelay, signer };
@@ -1969,6 +1988,7 @@ module.exports = {
   buildBatch,
   checkApprovals,
   resolveApproveEntry,
+  refuseStakingPoolUpgrades,
   encodeScheduleBatch,
   encodeExecuteBatch,
   describeCall,

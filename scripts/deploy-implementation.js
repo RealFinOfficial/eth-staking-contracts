@@ -1,4 +1,5 @@
 const hre = require("hardhat");
+const guard = require("./lib/staking-pool-guard");
 const { Manifest } = require("@openzeppelin/upgrades-core");
 const pools = require("./lib/pools");
 
@@ -679,43 +680,12 @@ async function deployImplementation(options) {
 }
 
 /**
- * Review fix of 2026-12-10: a staking contract (`WeightedStakingPoolV3`) is upgraded in place ONLY
- * when it already runs the reward revision of Road to Mainnet Staking (its `rewardToken()` answers
- * and is not zero) AND holds no stake (`totalStaked() == 0`). A proxy on an earlier implementation
- * with stakes in it would lock every exit after the upgrade (no reward totals, no penalty duration,
- * no reward token): Road to Mainnet Staking needs NEW proxies.
+ * Reviews of 2026-12-10: the staking contract (`WeightedStakingPoolV3`) is upgraded in place ONLY
+ * when it already runs the current reward revision (reward token, reward target, penalty receiver)
+ * and holds no stake (`scripts/lib/staking-pool-guard.js`). Road to Mainnet Staking needs NEW proxies.
  */
 async function refuseStakingPoolUpgrade(proxyAddress) {
-  const pool = new hre.ethers.Contract(
-    proxyAddress,
-    ["function rewardToken() view returns (address)", "function totalStaked() view returns (uint256)"],
-    hre.ethers.provider
-  );
-  const newProxies =
-    "Road to Mainnet Staking needs NEW proxies (scripts/deploy-staking-v3.js on a registry without the v3 " +
-    "entries); a staking contract is never upgraded into it in place.";
-  let rewardToken;
-  try {
-    rewardToken = await pool.rewardToken();
-  } catch (error) {
-    throw new Error(
-      `Refused: the WeightedStakingPoolV3 proxy ${proxyAddress} does not answer rewardToken(), so it runs an ` +
-        `implementation before the reward revision. ${newProxies}`
-    );
-  }
-  if (hre.ethers.getAddress(rewardToken) === hre.ethers.ZeroAddress) {
-    throw new Error(
-      `Refused: the WeightedStakingPoolV3 proxy ${proxyAddress} has no reward token (rewardToken() is zero), so it ` +
-        `is not on the reward revision. ${newProxies}`
-    );
-  }
-  const staked = await pool.totalStaked();
-  if (staked > 0n) {
-    throw new Error(
-      `Refused: the WeightedStakingPoolV3 proxy ${proxyAddress} holds stakes (totalStaked() = ${staked}); an ` +
-        `upgrade in place would put those stakes at risk. ${newProxies}`
-    );
-  }
+  return guard.refuseStakingPoolUpgrade(proxyAddress, hre.ethers.provider);
 }
 
 async function main() {

@@ -799,4 +799,69 @@ describe("lp-timelock.js — batches", function () {
       ).to.throw(/needs the WeightedStakingPoolV3 entry/);
     });
   });
+
+  // Second security review of 2026-12-10: an upgradeToAndCall aimed at the staking contract recorded
+  // for the chain is refused at schedule AND at execute unless that contract is already on the reward
+  // revision (reward token, reward target above zero, penalty receiver) and holds no stake.
+  describe("the staking contract upgrade refusal", function () {
+    const UPGRADE = (target) => ({ fn: "upgradeToAndCall", target, args: [ethers.ZeroAddress, "0x"] });
+    let assetToken, usdcToken;
+
+    before(async function () {
+      const Token = await ethers.getContractFactory("MockERC20Permit", deployer);
+      assetToken = await Token.deploy("Asset", "ASSET", ethers.parseEther("1000000"), 18);
+      usdcToken = await Token.deploy("USDC", "USDC", 10n ** 15n, 6);
+    });
+
+    async function proxyOf(name, args) {
+      const impl = await (await ethers.getContractFactory(name, deployer)).deploy();
+      const init = impl.interface.encodeFunctionData("initialize", args);
+      const proxy = await (await ethers.getContractFactory("LPProxy", deployer)).deploy(await impl.getAddress(), init);
+      return ethers.getContractAt(name, await proxy.getAddress(), deployer);
+    }
+
+    async function window() {
+      const now = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+      return [now, now + 90n * 86400n];
+    }
+
+    const poolsFor = (address) => ({
+      registryAddress: (chainId, kind) => (kind === "WeightedStakingPoolV3" ? address : undefined),
+    });
+
+    it("refuses an empty proxy on the earlier reward revision (the reviewer's case)", async function () {
+      const [s, e] = await window();
+      const old = await proxyOf("WeightedStakingPoolV3WeightedMock", [
+        deployer.address, await assetToken.getAddress(), await usdcToken.getAddress(), s, e, deployer.address, false,
+      ]);
+      const address = await old.getAddress();
+      await expect(
+        lpTimelock.refuseStakingPoolUpgrades(poolsFor(address), 31337, ethers.provider, [UPGRADE(address)])
+      ).to.be.rejectedWith(/does not answer rewardTarget\(\).*NEW proxies/s);
+    });
+
+    it("refuses a proxy on the reward revision that holds stakes, accepts an empty one, ignores other targets", async function () {
+      const [s, e] = await window();
+      const fresh = await proxyOf("WeightedStakingPoolV3", [
+        deployer.address, await assetToken.getAddress(), await usdcToken.getAddress(), s, e, deployer.address,
+        "0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a", 75_000n * 10n ** 6n,
+      ]);
+      const address = await fresh.getAddress();
+      const pools = poolsFor(address);
+      await lpTimelock.refuseStakingPoolUpgrades(pools, 31337, ethers.provider, [UPGRADE(address)]); // empty: allowed
+      // A stake that arrives during the delay: refused at execute.
+      await (await fresh.setMigrator(deployer.address)).wait();
+      await (await assetToken.approve(address, ethers.parseEther("1"))).wait();
+      await (await fresh.stakeFor(other.address, ethers.parseEther("1"))).wait();
+      await expect(
+        lpTimelock.refuseStakingPoolUpgrades(pools, 31337, ethers.provider, [UPGRADE(address)])
+      ).to.be.rejectedWith(/holds stakes .*NEW proxies/s);
+      // Another target, or another function on the pool, is not this check's business.
+      await lpTimelock.refuseStakingPoolUpgrades(pools, 31337, ethers.provider, [UPGRADE(vaultAddr)]);
+      await lpTimelock.refuseStakingPoolUpgrades(pools, 31337, ethers.provider, [
+        { fn: "setSigner", target: address, args: [deployer.address] },
+      ]);
+      await lpTimelock.refuseStakingPoolUpgrades(poolsFor(undefined), 31337, ethers.provider, [UPGRADE(address)]);
+    });
+  });
 });
