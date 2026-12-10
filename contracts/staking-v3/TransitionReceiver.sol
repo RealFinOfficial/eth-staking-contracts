@@ -205,8 +205,9 @@ contract TransitionReceiver is Initializable, UUPSUpgradeable, Ownable2StepUpgra
     /**
      * @notice Stakes, for `holder`, what arrived at the holder's receiving address of `route`, as far
      *         as the voucher allows. The deliverer or the holder.
-     * @dev Takes `min(balance, voucher limit - delivered so far)` of each token (no USDC for route 3,
-     *      nor for route 2 once its position exists), pulls it from the holding contract, approves
+     * @dev Takes `min(balance, voucher limit - delivered so far)` of each token (no USDC for route 3
+     *      only; route 2 takes USDC also after its position exists, the top-up of 2026-12-10), pulls
+     *      it from the holding contract, approves
      *      exactly it to the migrator, calls the route's migrator entry (which pulls it and reverts
      *      on any rule it breaks; its revert bubbles up unchanged) and sets both approvals back to
      *      zero. The rest stays at the receiving address.

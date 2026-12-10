@@ -407,6 +407,31 @@ describe("Transition scripts", function () {
     });
   });
 
+  // Second security review of 2026-12-10: the rehearsal's `status` and `withdraw` read the reward
+  // views only when the contract answers every one of them; an earlier reward revision (no
+  // rewardTarget()) and the minimal pool keep the old output.
+  describe("v3-rehearsal.js: the probe of the staking contract's revision", function () {
+    it("is true for the current pool and false for an earlier reward revision", async function () {
+      const { hasRewardViews } = require("../../scripts/v3-rehearsal");
+      const w = await deployWorld();
+      expect(await hasRewardViews({ poolV3: w.poolV3, wallets: { A: w.alice } })).to.equal(true);
+
+      const [deployer] = await ethers.getSigners();
+      const now = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+      const impl = await (await ethers.getContractFactory("WeightedStakingPoolV3WeightedMock", deployer)).deploy();
+      const init = impl.interface.encodeFunctionData("initialize", [
+        deployer.address, await w.asset.getAddress(), await w.usdc.getAddress(), now, now + 86400n, deployer.address, false,
+      ]);
+      const proxy = await (await ethers.getContractFactory("LPProxy", deployer)).deploy(await impl.getAddress(), init);
+      // Read through the CURRENT ABI, as the rehearsal does: rewardToken() answers, rewardTarget() does not.
+      const old = await ethers.getContractAt("WeightedStakingPoolV3", await proxy.getAddress());
+      expect(await old.rewardToken()).to.equal(await w.usdc.getAddress());
+      const ctx = { poolV3: old, wallets: { A: w.alice } };
+      expect(await hasRewardViews(ctx)).to.equal(false);
+      expect(ctx.rewardViews).to.equal(false, "probed once, remembered");
+    });
+  });
+
   describe("the targeted stake commands (v3-rehearsal.js fund, sw2-stake, v1-stake)", function () {
     const TOKENS = (n) => BigInt(n) * 10n ** 18n;
     const DAY = 86400;

@@ -390,14 +390,26 @@ const actions = {
 };
 
 /**
- * Whether the staking contract runs the reward revision of Road to Mainnet Staking (2026-12-10):
- * probed ONCE per run with `rewardToken()`. The recorded rehearsal sets run the earlier
- * implementation, which has none of the reward views; for them the output stays as before.
+ * Whether the staking contract runs the CURRENT reward revision of Road to Mainnet Staking
+ * (2026-12-10): probed ONCE per run with every view `withdraw` and `status` read, `rewardToken()`,
+ * `rewardTarget()`, `rewardsFunded()`, `stakeInfo()`, `getUserWeight()`, `getPendingReward()`,
+ * `getCurrentPenaltyPct()`, `getTotalEffectiveWeight()` and `totalRewards()`. The recorded
+ * rehearsal sets run earlier implementations (the minimal pool, or an earlier reward revision
+ * without the reward target); for them the output stays as before.
  */
 async function hasRewardViews(ctx) {
   if (ctx.rewardViews === undefined) {
+    const probe = ctx.wallets && ctx.wallets.A ? ctx.wallets.A.address : E.ZeroAddress;
     try {
       await ctx.poolV3.rewardToken();
+      await ctx.poolV3.rewardTarget();
+      await ctx.poolV3.rewardsFunded();
+      await ctx.poolV3.stakeInfo(probe);
+      await ctx.poolV3.getUserWeight(probe);
+      await ctx.poolV3.getPendingReward(probe);
+      await ctx.poolV3.getCurrentPenaltyPct();
+      await ctx.poolV3.getTotalEffectiveWeight();
+      await ctx.poolV3.totalRewards();
       ctx.rewardViews = true;
     } catch (error) {
       ctx.rewardViews = false;
@@ -579,7 +591,7 @@ async function main() {
   await actions[action](ctx);
 }
 
-module.exports = { runTransition, runStakeCommand, actions };
+module.exports = { runTransition, runStakeCommand, actions, hasRewardViews };
 
 if (require.main === module) {
   main().catch((error) => {
