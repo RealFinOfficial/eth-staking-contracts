@@ -296,9 +296,12 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   the reward only once `rewardsFunded()`; otherwise the wallet keeps its final weight as its claim
   and takes the USDC later with `claimReward()` (`RewardsNotFunded` before the target). A wallet is
   paid once (its weight is cleared, the denominator never shrinks). `emergencyUnstake()` keeps the
-  claim too. The reward pool goes in through a timelock batch (`scripts/v3-add-rewards-batch.js`:
+  claim too. `setRewardTarget(newTarget)` (owner) repairs a wrong or unreachable target while NO
+  reward has been paid (`RewardTargetFrozen`), never zero or below `totalRewards`; a target equal to
+  `totalRewards` opens the payout. The reward pool goes in through a timelock batch (`scripts/v3-add-rewards-batch.js`:
   approve + `addRewards`, at most what is missing to the target; `lp-timelock.js` accepts an
-  `approve` only directly before `addRewards` on the staking contract recorded for the chain).
+  `approve` only directly before `addRewards` on the staking contract recorded for the chain, and a
+  `transfer` only of that reward token and only to the chain's recorded operator Safe).
   - **The 30-day bonus rule (2026-11-17).** Every way into v3.0 (direct stake, "stake more", and
     the three migrator routes, both parts of `moveToLp` included) reserves its FULL rate, never
     scaled by time, only while `block.timestamp < pool.bonusCutoff()` = `endEpoch - 29 days` (30
@@ -372,7 +375,10 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   guard and the swap floor of `compoundFor`, the bought and delivered $ASSET staked, `lpBps` on
   `assetAmount + min(bought, usdcInAsset(usdc))` before the cutoff. `TransitionReceiver` offers USDC
   to option 2 also after its position; option 3 never. `UsdcNotAccepted` stays declared in
-  `StakingMigratorBase` (unchanged by rule), no longer raised.
+  `StakingMigratorBase` (unchanged by rule), no longer raised. For the backend: a later option-2
+  delivery WITH USDC is paused, price-guarded and floored as a whole like option 1 (never sign USDC
+  room beyond verified USDC), and one delivery has ONE burn time for everything it carries (sign the
+  latest send time; split funds from before and after the cutoff into separate vouchers).
   Deploy or upgrade the pool, the bonus vault and the migrator (its module) TOGETHER: a new vault
   on an old pool reverts every route reservation, a new module on an old pool every delivery.
 

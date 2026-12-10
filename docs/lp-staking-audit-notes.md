@@ -1862,7 +1862,17 @@ time, and a penalty for leaving early. NO multiplier and no signed weight came b
   at most one unit per wallet, which stays counted as owed. `emergencyUnstake()` pays the principal
   only, forfeits nothing and keeps the claim. `recoverExcessRewards()` (owner, after the end) moves
   only what is above `totalRewards - totalRewardsClaimed` (the whole balance only when no wallet has
-  any weight). `recoverERC20` refuses the reward token.
+  any weight). `recoverERC20` refuses the reward token. `setRewardTarget(newTarget)` (owner, code
+  review of 2026-12-10) moves the target before or after the end ONLY while nothing has been paid
+  (`RewardTargetFrozen`): once a share is paid it was computed on the funded total, and a moved
+  target could not change it for the others. Never zero (`ZeroRewardTarget`), never below
+  `totalRewards` (`RewardTargetBelowFunded`); `RewardTargetSet(previous, new)`. It repairs a wrong
+  target at deployment or a pool the company leaves smaller; without it a pool that cannot reach its
+  target would lock its USDC until an upgrade. No deadline and no sweep of unclaimed shares
+  (decided). USDC that reaches the timelock (`recoverExcessRewards`, `recoverERC20`, a funder's
+  excess) leaves it through `lp-timelock.js`'s owner-tier `transfer`, refused for any token but the
+  recorded reward token and any recipient but the chain's recorded operator Safe, at schedule and
+  at execute.
 - **Funding.** `addRewards(amount)` (owner = timelock) pulls from its caller: the timelock holds the
   USDC and approves the pool in the same batch (`scripts/v3-add-rewards-batch.js`, which checks that
   the pool's owner is the recorded timelock with no pending handover and refuses an amount above
@@ -1923,6 +1933,16 @@ from the voucher's burn time. A later delivery with neither token reverts `ZeroA
 total stays bounded by `usdcLimit` (`RewardExceedsEligible`). `UsdcNotAccepted` stays declared in
 `StakingMigratorBase` (that file may not change) and is no longer raised.
 `TransitionReceiver._deliverable` offers USDC to option 2 also after its position; option 3 never.
+
+Two facts for operators and for the backend that signs the vouchers (no contract change, decided):
+(a) a later delivery of option 2 that carries USDC is subject, AS A WHOLE, to the compound pause,
+the price guard and the swap floor, exactly like an option-1 delivery: while the compound routes are
+paused, or the price is off its TWAP, it reverts and everything it would carry waits at the
+receiving address. The backend must therefore never sign USDC room in a voucher beyond USDC it has
+verified at the receiving address, and should deliver $ASSET-only parts under their own voucher.
+(b) one delivery has ONE burn time, which decides the bonus window and the start of the weight for
+everything delivered in that call. The backend signs the LATEST send time among the funds a voucher
+covers, and delivers funds sent before and after the bonus cutoff under separate vouchers.
 Tests: `test_TopUp_*` in `MigratorDelivery.t.sol`, `testFuzz_TopUp_*` in `TransitionFuzz.t.sol`,
 `invariant_ThePoolBonusIsTheVaultReservation` in `TransitionInvariants.t.sol`, the USDC top-up on
 the real Fuji pool in `fork/TransitionFujiFork.t.sol`,

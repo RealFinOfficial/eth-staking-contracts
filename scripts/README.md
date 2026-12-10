@@ -918,6 +918,13 @@ below). Forfeited amounts stay in the vault as surplus
   - `recoverExcessRewards()` (owner, after the end) moves only what is above `totalRewards -
     totalRewardsClaimed`, funded or not (the whole balance only when no wallet has any weight);
     the rounding units stay counted as owed. `recoverERC20` never moves the reward token.
+  - `setRewardTarget(newTarget)` (owner, code review of 2026-12-10) repairs a wrong target or a pool
+    the company decides to leave smaller: before or after the end, ONLY while no reward has been
+    paid (`RewardTargetFrozen(totalRewardsClaimed)`), never zero (`ZeroRewardTarget()`), never
+    below what the pool holds (`RewardTargetBelowFunded(newTarget, totalRewards)`); event
+    `RewardTargetSet(previousTarget, newTarget)`. A target equal to `totalRewards` opens the payout
+    with the shares of that total; a higher one closes it again. Through the timelock
+    (`lp-timelock.js`, owner tier `setRewardTarget`, in base units of the reward token).
 - Leaving before the end, `withdraw(amount)`: from `activationEpoch` on, a penalty on the withdrawn
   $ASSET, 50 % at the activation falling in a straight line to 5 % at the end
   (`amount x (4,500 x remaining + 500 x duration) / (duration x 10,000)`), goes to
@@ -1018,7 +1025,7 @@ a settled record is never touched. `totalLpReserved()` therefore does not stay i
 | `unstake()` | a staker, from `endEpoch` | the whole principal, always; the reward too once `rewardsFunded()` (`Unstaked`, reward 0 otherwise, the claim kept); returns the reward |
 | `claimReward()` | a wallet with a claim, from `endEpoch`, once `rewardsFunded()` | the wallet's share, once (`RewardClaimed`); returns it |
 | `emergencyUnstake()` | a staker, from `endEpoch` | the whole principal, no reward, no forfeiture, the claim kept (`EmergencyUnstaked`) |
-| `addRewards(amount)`, `recoverExcessRewards()` | the owner (the timelock) | the reward pool in, from the caller, up to `rewardTarget()` (`RewardsAdded`); after the end, the reward token above what is still owed out |
+| `addRewards(amount)`, `setRewardTarget(newTarget)`, `recoverExcessRewards()` | the owner (the timelock) | the reward pool in, from the caller, up to `rewardTarget()` (`RewardsAdded`); after the end, the reward token above what is still owed out |
 | `setSigner`, `setMigrator`, `setBonusVault`, `recoverERC20`, `upgradeToAndCall`, `transferOwnership` | the owner (the timelock) | `renounceOwnership` reverts. `setBonusVault`: before `endEpoch` a linked vault can be neither unlinked nor replaced (`BonusVaultLocked(current, endEpoch)`); linking from zero is always allowed. `recoverERC20`: never the reward token ("Cannot recover reward token"); of $ASSET only `balanceOf(pool) - totalStaked` (`SurplusExceeded(requested, available)` above it); any other token in full |
 
 Views: `stakingToken()`, `rewardToken()`, `activationEpoch()`, `endEpoch()`, `poolDuration()`,
@@ -1141,6 +1148,15 @@ may be funded in parts, before or after the end; a second part of the same amoun
 spender with the same amount, and from a batch file only on the reward token of the staking contract
 recorded for the chain, with that contract as spender.
 
+**USDC in the timelock (code review of 2026-12-10).** `recoverExcessRewards()` and `recoverERC20()`
+pay the owner, which is the timelock, and a funder may send the timelock more USDC than the pool
+still accepts. `lp-timelock.js` moves it out with an owner-tier `transfer(to, amount)` that is
+restricted twice: the token must be the reward token recorded for the chain's staking contract
+(`WeightedStakingPoolV3.rewardToken` in deployments.json, target `RewardToken` or that address), and
+the recipient must be the chain's recorded operator Safe (the `LPStakingVault` entry's `operator`).
+Any other token or recipient is refused when the operation is scheduled and again when it is
+executed, in a single operation and in a batch.
+
 ```bash
 V3_REWARD_AMOUNT=75000 [V3_POOL=0xPool] [V3_BATCH_FILE=<file>] \
   npx hardhat run scripts/v3-add-rewards-batch.js --network avalanche-fuji
@@ -1191,6 +1207,17 @@ guard apply, the USDC is swapped with the floor of option 1 (`max(minAssetOut, u
 before the cutoff, weighted from that time. The receiver offers USDC to option 2 also after its
 position exists; option 3 never gets USDC. `TransitionDelivered` and `Delivered` carry the USDC, the
 bought and the staked figures of each part.
+
+Two facts for the backend that signs the vouchers (operators, read them before a top-up goes live):
+- A later option-2 delivery that carries USDC is subject, as a whole, to the compound pause, the
+  price guard and the swap floor, exactly like an option-1 delivery: while the compound routes are
+  paused, or the price is off its TWAP, such a delivery reverts and the funds wait at the receiving
+  address (its $ASSET too). So the backend never signs USDC room in a voucher beyond USDC it has
+  verified at the receiving address, and it delivers $ASSET-only parts under their own voucher.
+- One delivery has ONE burn time (`v.burnTime`). It decides the bonus window (before the cutoff or
+  not) and the start of the weight for EVERYTHING delivered in that call. The backend therefore signs
+  the LATEST send time among the funds a voucher covers, and delivers funds sent before and after the
+  bonus cutoff under separate vouchers.
 
 **The holder release switch (2026-11-23).** `TransitionReceiver.release(holder, route)` by the holder
 itself passes only while `holderReleaseOpen()` is true, otherwise it reverts `HolderReleaseClosed()`.
