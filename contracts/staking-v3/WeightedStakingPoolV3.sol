@@ -173,6 +173,9 @@ contract WeightedStakingPoolV3 is
         bool rewardsWaived;
         /// The receiver of the early-withdrawal penalty (APPENDED 2026-12-10).
         address penaltyReceiver;
+        /// The full reward pool: no reward is paid before `totalRewards` reaches it (APPENDED
+        /// 2026-12-10, the owner's rule).
+        uint256 rewardTarget;
     }
 
     /// @dev keccak256(abi.encode(uint256(keccak256("real.staking.storage.WeightedStakingPoolV3")) - 1)) & ~0xff
@@ -192,6 +195,7 @@ contract WeightedStakingPoolV3 is
     event RewardTermsInitialized(
         address indexed rewardToken,
         address indexed penaltyReceiver,
+        uint256 rewardTarget,
         uint256 maxPenaltyBps,
         uint256 minPenaltyBps,
         uint256 bpsDenominator
@@ -218,8 +222,11 @@ contract WeightedStakingPoolV3 is
         uint256 userWeight,
         uint256 totalEffectiveWeight
     );
-    /// @notice `user` took the whole principal back after `endEpoch`, without a reward.
+    /// @notice `user` took the whole principal back after `endEpoch`, without a reward; its claim
+    ///         is kept for {claimReward}.
     event EmergencyUnstaked(address indexed user, uint256 amount);
+    /// @notice `user` was paid its share of the reward pool by {claimReward}.
+    event RewardClaimed(address indexed user, uint256 reward, uint256 userWeight, uint256 totalEffectiveWeight);
     /// @notice The reward pool grew by `amount` to `totalRewards`.
     event RewardsAdded(uint256 amount, uint256 totalRewards);
     /// @notice A wallet's state after a change (`bonus` = its loyalty bonus in the rate).
@@ -256,9 +263,10 @@ contract WeightedStakingPoolV3 is
     error BonusVaultLocked(address current, uint256 endEpoch);
     /// @dev {recoverERC20} of the staking token above the surplus (`balance - totalStaked`).
     error SurplusExceeded(uint256 requested, uint256 available);
-    /// @dev {addRewards} at or after `endEpoch` while the reward pool already holds `totalRewards`:
-    ///      after the end only the first funding is possible.
-    error RewardsAlreadyFunded(uint256 totalRewards, uint256 endEpoch);
+    /// @dev {addRewards} would take the reward pool to `newTotal`, above its `rewardTarget`.
+    error RewardTargetExceeded(uint256 newTotal, uint256 rewardTarget);
+    /// @dev {claimReward} while the reward pool holds `totalRewards`, less than its `rewardTarget`.
+    error RewardsNotFunded(uint256 totalRewards, uint256 rewardTarget);
 
     // ──────────────────────── Constructor / initializer ────────
 
@@ -277,6 +285,8 @@ contract WeightedStakingPoolV3 is
      * @param endEpoch_ End of the window; also the bonus unlock time.
      * @param signer_ The `StakeVoucher` signer (the backend key).
      * @param penaltyReceiver_ The receiver of the early-withdrawal penalty.
+     * @param rewardTarget_ The full reward pool (75,000 USDC on mainnet): no reward is paid before
+     *        the pool holds exactly this.
      * @dev The migrator and the bonus vault do not exist yet when the pool is deployed; the deploy
      *      script links them afterwards with {setMigrator} and {setBonusVault}.
      */
@@ -287,7 +297,8 @@ contract WeightedStakingPoolV3 is
         uint256 activationEpoch_,
         uint256 endEpoch_,
         address signer_,
-        address penaltyReceiver_
+        address penaltyReceiver_,
+        uint256 rewardTarget_
     ) external initializer {
         require(stakingToken_ != address(0), "Invalid staking token");
         require(rewardToken_ != address(0), "Invalid reward token");
@@ -295,6 +306,7 @@ contract WeightedStakingPoolV3 is
         require(endEpoch_ > activationEpoch_, "End must be after activation");
         require(signer_ != address(0), "Invalid signer");
         require(penaltyReceiver_ != address(0), "Invalid penalty receiver");
+        require(rewardTarget_ > 0, "Invalid reward target");
 
         __Ownable_init(owner_);
         __Ownable2Step_init();
@@ -309,10 +321,11 @@ contract WeightedStakingPoolV3 is
         $.globalLastUpdateTime = activationEpoch_;
         $.signer = signer_;
         $.penaltyReceiver = penaltyReceiver_;
+        $.rewardTarget = rewardTarget_;
 
         emit PoolInitialized(stakingToken_, activationEpoch_, endEpoch_, signer_);
         emit RewardTermsInitialized(
-            rewardToken_, penaltyReceiver_, MAX_PENALTY_BPS, MIN_PENALTY_BPS, BPS_DENOMINATOR
+            rewardToken_, penaltyReceiver_, rewardTarget_, MAX_PENALTY_BPS, MIN_PENALTY_BPS, BPS_DENOMINATOR
         );
         emit SignerChanged(address(0), signer_);
     }
@@ -470,12 +483,13 @@ contract WeightedStakingPoolV3 is
         _emitGlobal();
     }
 
-    /// @notice After `endEpoch`: the whole principal and the wallet's share of the reward pool.
-    ///         Reverts until the reward pool is funded ({emergencyUnstake} does not).
+    /// @notice After `endEpoch`: the whole principal, ALWAYS. When the reward pool has reached its
+    ///         target ({rewardsFunded}) also the wallet's share of it, unless already claimed. Before
+    ///         that no USDC is paid and the wallet keeps its final weight as its claim for
+    ///         {claimReward}.
     function unstake() external nonReentrant returns (uint256 reward) {
         PoolStorage storage $ = _poolStorage();
         require(block.timestamp >= $.endEpoch, "Pool not ended yet");
-        require($.totalRewards > 0, "Rewards not funded");
 
         _updateGlobal();
         _updateUser(msg.sender);
@@ -486,26 +500,22 @@ contract WeightedStakingPoolV3 is
 
         uint256 userWeight = info.accumulatedWeight;
         uint256 totalEffective = _totalEffectiveWeight();
-        if (totalEffective > 0) reward = Math.mulDiv($.totalRewards, userWeight, totalEffective);
 
         $.totalWeightedStaked -= amount + info.weight;
         info.amount = 0;
         info.weight = 0;
-        info.accumulatedWeight = 0;
         $.totalStaked -= amount;
-        $.totalRewardsClaimed += reward;
-        $.claimedRewards[msg.sender] += reward;
-
         $.stakingToken.safeTransfer(msg.sender, amount);
-        if (reward > 0) $.rewardToken.safeTransfer(msg.sender, reward);
+
+        if (_rewardsFunded()) reward = _payReward(msg.sender, userWeight, totalEffective);
 
         emit Unstaked(msg.sender, amount, reward, $.claimedRewards[msg.sender], userWeight, totalEffective);
         _emitStakeUpdated(msg.sender);
         _emitGlobal();
     }
 
-    /// @notice After `endEpoch`: the whole principal, no reward. The wallet's weight is not
-    ///         forfeited: its share stays in the denominator and is never paid.
+    /// @notice After `endEpoch`: the whole principal, no reward and no forfeiture. The wallet keeps
+    ///         its final weight as its claim for {claimReward}.
     function emergencyUnstake() external nonReentrant {
         PoolStorage storage $ = _poolStorage();
         require(block.timestamp >= $.endEpoch, "Pool not ended yet");
@@ -515,17 +525,40 @@ contract WeightedStakingPoolV3 is
         require(amount > 0, "Nothing to unstake");
 
         _updateGlobal();
+        _updateUser(msg.sender);
 
         $.totalWeightedStaked -= amount + info.weight;
         info.amount = 0;
         info.weight = 0;
-        info.accumulatedWeight = 0;
-        info.lastUpdateTime = 0;
         $.totalStaked -= amount;
 
         $.stakingToken.safeTransfer(msg.sender, amount);
 
         emit EmergencyUnstaked(msg.sender, amount);
+        _emitStakeUpdated(msg.sender);
+        _emitGlobal();
+    }
+
+    /**
+     * @notice After `endEpoch` and once the reward pool has reached its target: the caller's share,
+     *         `totalRewards x walletWeight / totalEffectiveWeight`, whether its principal is still
+     *         staked or already taken. Paid once: the wallet's weight is cleared, the denominator
+     *         is not, so every wallet gets the same share in any order.
+     */
+    function claimReward() external nonReentrant returns (uint256 reward) {
+        PoolStorage storage $ = _poolStorage();
+        require(block.timestamp >= $.endEpoch, "Pool not ended yet");
+        if (!_rewardsFunded()) revert RewardsNotFunded($.totalRewards, $.rewardTarget);
+
+        _updateGlobal();
+        _updateUser(msg.sender);
+
+        uint256 userWeight = $.stakes[msg.sender].accumulatedWeight;
+        require(userWeight > 0, "Nothing to claim");
+        uint256 totalEffective = _totalEffectiveWeight();
+        reward = _payReward(msg.sender, userWeight, totalEffective);
+
+        emit RewardClaimed(msg.sender, reward, userWeight, totalEffective);
         _emitStakeUpdated(msg.sender);
         _emitGlobal();
     }
@@ -561,30 +594,28 @@ contract WeightedStakingPoolV3 is
     }
 
     /// @notice Fund the reward pool: `amount` of the reward token pulled from the caller (the owner).
-    ///         Before `endEpoch` any number of fundings add up. At and after the end only the FIRST
-    ///         funding is accepted ({RewardsAlreadyFunded} otherwise): a rescue for a late funding,
-    ///         made before anyone could unstake (`unstake` needs a funded pool), so every wallet
-    ///         shares the whole pool; a later top-up would be split unfairly between the wallets that
-    ///         already left and those that did not.
+    ///         Any number of parts, before and after `endEpoch`, up to the `rewardTarget` and never
+    ///         above it ({RewardTargetExceeded}). No reward is paid before the target is reached, so
+    ///         a late part cannot be split unfairly.
     function addRewards(uint256 amount) external onlyOwner {
         require(amount > 0, "Amount must be > 0");
         PoolStorage storage $ = _poolStorage();
-        if (block.timestamp >= $.endEpoch && $.totalRewards > 0) {
-            revert RewardsAlreadyFunded($.totalRewards, $.endEpoch);
-        }
+        uint256 newTotal = $.totalRewards + amount;
+        if (newTotal > $.rewardTarget) revert RewardTargetExceeded(newTotal, $.rewardTarget);
         $.rewardToken.safeTransferFrom(msg.sender, address(this), amount);
         $.totalRewards += amount;
         emit RewardsAdded(amount, $.totalRewards);
     }
 
-    /// @notice After the end: the reward token above what is still owed to the wallets that have
-    ///         not unstaked yet, or the whole balance once no principal or no weight is left.
+    /// @notice After the end: the reward token above what is still owed (`totalRewards -
+    ///         totalRewardsClaimed`, funded or not, whether the wallets still stake or not), or the
+    ///         whole balance when no wallet has any weight to claim with.
     function recoverExcessRewards() external onlyOwner {
         PoolStorage storage $ = _poolStorage();
         require(block.timestamp >= $.endEpoch, "Pool not ended yet");
         uint256 balance = $.rewardToken.balanceOf(address(this));
         uint256 recoverable;
-        if (_totalEffectiveWeight() == 0 || $.totalStaked == 0) {
+        if (_totalEffectiveWeight() == 0) {
             recoverable = balance;
         } else {
             uint256 outstanding = $.totalRewards - $.totalRewardsClaimed;
@@ -641,6 +672,16 @@ contract WeightedStakingPoolV3 is
 
     function penaltyReceiver() external view returns (address) {
         return _poolStorage().penaltyReceiver;
+    }
+
+    /// @notice The full reward pool: no reward is paid before `totalRewards` reaches it.
+    function rewardTarget() external view returns (uint256) {
+        return _poolStorage().rewardTarget;
+    }
+
+    /// @notice True once the reward pool holds its full target (`totalRewards >= rewardTarget`).
+    function rewardsFunded() external view returns (bool) {
+        return _rewardsFunded();
     }
 
     /**
@@ -773,6 +814,22 @@ contract WeightedStakingPoolV3 is
     }
 
     // ──────────────────────── Internal helpers ─────────────────
+
+    function _rewardsFunded() private view returns (bool) {
+        PoolStorage storage $ = _poolStorage();
+        return $.totalRewards >= $.rewardTarget;
+    }
+
+    /// @dev Pays `user` its share and clears its weight (never twice); the totals in the
+    ///      denominator are not touched.
+    function _payReward(address user, uint256 userWeight, uint256 totalEffective) private returns (uint256 reward) {
+        PoolStorage storage $ = _poolStorage();
+        if (totalEffective > 0) reward = Math.mulDiv($.totalRewards, userWeight, totalEffective);
+        $.stakes[user].accumulatedWeight = 0;
+        $.totalRewardsClaimed += reward;
+        $.claimedRewards[user] += reward;
+        if (reward > 0) $.rewardToken.safeTransfer(user, reward);
+    }
 
     /// @dev The clock clamped to `[activationEpoch, endEpoch]`.
     function _effectiveTime() private view returns (uint256) {

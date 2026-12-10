@@ -153,7 +153,8 @@ contract TransitionUpgradeForkTest is Test {
                 block.timestamp,
                 block.timestamp + 90 days,
                 signer_,
-                0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a
+                0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a,
+                uint256(75_000e6)
             )
         );
         return WeightedStakingPoolV3(address(new LPProxy(address(new WeightedStakingPoolV3()), init)));

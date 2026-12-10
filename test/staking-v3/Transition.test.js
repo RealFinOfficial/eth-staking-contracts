@@ -151,7 +151,7 @@ describe("Transition (spec 01 §9)", function () {
       expect(await w.usdc.allowance(await w.receiver.getAddress(), await w.migrator.getAddress())).to.equal(0n);
     });
 
-    it("route 2: one position only once the matching $ASSET is there, then top-ups into Testnet Staking", async function () {
+    it("route 2: one position only once the matching $ASSET is there, then top-ups (also USDC, swapped) into the staking contract", async function () {
       await w.payUsdc(w.alice, 2, R);
       await w.payAsset(w.alice, 2, 1_000n * 10n ** 18n);
       const v = await w.voucher(w.alice, 2, { principal: P, reward: R });
@@ -165,9 +165,10 @@ describe("Transition (spec 01 §9)", function () {
       await w.payAsset(w.alice, 2, 500n * 10n ** 18n);
       await w.payUsdc(w.alice, 2, 7n);
       const staked0 = await w.poolV3.stakes(w.alice.address);
+      // The top-up of 2026-12-10: the later USDC is swapped (4 $ASSET per USDC) and staked too.
       await w.deliver(w.alice, 2, await w.voucher(w.alice, 2, { principal: P, reward: R + 7n }));
-      expect(await w.poolV3.stakes(w.alice.address)).to.equal(staked0 + 500n * 10n ** 18n);
-      expect(await w.usdc.balanceOf(await w.at(w.alice, 2))).to.equal(7n, "later USDC waits for release");
+      expect(await w.poolV3.stakes(w.alice.address)).to.equal(staked0 + 500n * 10n ** 18n + 7n * 4n * 10n ** 12n);
+      expect(await w.usdc.balanceOf(await w.at(w.alice, 2))).to.equal(0n, "the top-up USDC is taken");
       expect(await w.bonusVault.lpTokensOf(w.alice.address)).to.have.length(1);
     });
 

@@ -38,12 +38,16 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
     uint256 internal end;
 
     uint256 internal constant AMOUNT = 1_000e18;
+    uint256 internal constant TARGET = 100e6;
     bytes32 internal constant NS = 0x2e7bda785777e966e24cba868272f146b3d9453f434083da348fd5d42a7a6e00;
 
     function setUp() public {
         _deployStakingV3();
         start = block.timestamp + 1 days;
         end = start + 30 days;
+        // `p` and the small pools of this suite pay their reward at a target of 100 USDC; the
+        // 90-day campaigns (`_campaign`) at 75,000 USDC, the mainnet figure.
+        rewardTarget = TARGET;
         p = _deployPoolV3(address(asset), start, end);
         book = _deployBonusVault(address(asset), carol, address(p), address(0));
         p.setMigrator(carol);
@@ -89,12 +93,16 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(p.BPS_DENOMINATOR(), 10000);
         assertEq(p.totalWeightedStaked(), 0);
         assertEq(p.totalRewards(), 0);
+        assertEq(p.rewardTarget(), TARGET);
+        assertFalse(p.rewardsFunded());
 
         WeightedStakingPoolV3 impl = new WeightedStakingPoolV3();
         vm.expectEmit();
         emit WeightedStakingPoolV3.PoolInitialized(address(asset), start, end, voucherSigner);
         vm.expectEmit();
-        emit WeightedStakingPoolV3.RewardTermsInitialized(address(usdcToken), PENALTY_RECEIVER, 5000, 500, 10000);
+        emit WeightedStakingPoolV3.RewardTermsInitialized(
+            address(usdcToken), PENALTY_RECEIVER, TARGET, 5000, 500, 10000
+        );
         vm.expectEmit();
         emit WeightedStakingPoolV3.SignerChanged(address(0), voucherSigner);
         new LPProxy(
@@ -107,14 +115,27 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         view
         returns (bytes memory)
     {
-        return
-            abi.encodeCall(WeightedStakingPoolV3.initialize, (address(this), staking, reward, s, e, signer_, receiver));
+        return _initDataTarget(staking, reward, s, e, signer_, receiver, TARGET);
+    }
+
+    function _initDataTarget(
+        address staking,
+        address reward,
+        uint256 s,
+        uint256 e,
+        address signer_,
+        address receiver,
+        uint256 target
+    ) internal view returns (bytes memory) {
+        return abi.encodeCall(
+            WeightedStakingPoolV3.initialize, (address(this), staking, reward, s, e, signer_, receiver, target)
+        );
     }
 
     /// @dev The reward, weight and penalty views are back (2026-12-10); the signed multiplier is
     ///      not: no weight constants, no weight vouchers, no `updateWeight`, no `rewardsWaived`.
     function test_Abi_TheRewardSurfaceIsBackWithoutTheSignedWeight() public view {
-        string[20] memory back = [
+        string[22] memory back = [
             "MAX_PENALTY_BPS()",
             "MIN_PENALTY_BPS()",
             "BPS_DENOMINATOR()",
@@ -134,7 +155,9 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
             "getTotalEffectiveWeight()",
             "getPendingReward(address)",
             "getCurrentPenaltyPct()",
-            "getCurrentPenalty(address)"
+            "getCurrentPenalty(address)",
+            "rewardTarget()",
+            "rewardsFunded()"
         ];
         for (uint256 i = 0; i < back.length; i++) {
             (bool ok,) = address(p).staticcall(abi.encodeWithSignature(back[i], alice));
@@ -193,6 +216,11 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         _expectInitRevert(
             impl, _initData(address(asset), usdc, start, end, voucherSigner, address(0)), "Invalid penalty receiver"
         );
+        _expectInitRevert(
+            impl,
+            _initDataTarget(address(asset), usdc, start, end, voucherSigner, PENALTY_RECEIVER, 0),
+            "Invalid reward target"
+        );
     }
 
     function _expectInitRevert(WeightedStakingPoolV3 impl, bytes memory data, bytes memory reason) internal {
@@ -204,9 +232,9 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         WeightedStakingPoolV3 impl = new WeightedStakingPoolV3();
         address usdc = address(usdcToken);
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        impl.initialize(address(this), address(asset), usdc, start, end, voucherSigner, PENALTY_RECEIVER);
+        impl.initialize(address(this), address(asset), usdc, start, end, voucherSigner, PENALTY_RECEIVER, TARGET);
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        p.initialize(address(this), address(asset), usdc, start, end, voucherSigner, PENALTY_RECEIVER);
+        p.initialize(address(this), address(asset), usdc, start, end, voucherSigner, PENALTY_RECEIVER, TARGET);
     }
 
     // ──────────────────────── stake (the StakeVoucher) ─────────
@@ -482,7 +510,6 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         book.reserve(alice, 50e18, uint64(end), 2);
         book.reserveLp(7, alice, 80e18, uint64(end));
         vm.stopPrank();
-        _fund(p, 100e6);
         vm.warp(end);
         vm.recordLogs();
         vm.prank(alice);
@@ -562,10 +589,7 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         p.unstake();
 
         vm.warp(end);
-        vm.prank(alice);
-        vm.expectRevert(bytes("Rewards not funded"));
-        p.unstake();
-        _fund(p, 100e6);
+        _fund(p, TARGET);
 
         uint256 before = asset.balanceOf(alice);
         uint256 usdcBefore = usdcToken.balanceOf(alice);
@@ -608,7 +632,6 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         vm.prank(alice);
         vm.expectRevert(bytes("Nothing to unstake"));
         p.emergencyUnstake();
-        _fund(p, 1e6);
         vm.prank(alice);
         vm.expectRevert(bytes("Nothing to unstake"));
         p.unstake();
@@ -622,7 +645,7 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
     /// @dev A fresh 90-day campaign (or any window) with its own bonus vault (migrator `carol`, no
     ///      LP vault) and the approvals of alice, bob and carol.
     function _campaign(uint256 s, uint256 e) internal returns (WeightedStakingPoolV3 q, V3BonusVault b) {
-        q = _deployPoolV3(address(asset), s, e);
+        q = _deployPoolV3Target(address(asset), s, e, 75_000e6);
         b = _deployBonusVault(address(asset), carol, address(q), address(0));
         q.setMigrator(carol);
         q.setBonusVault(address(b));
@@ -1143,7 +1166,6 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(v3, 0, "the old vault still forfeits on an early exit");
         assertEq(q.stakes(alice), AMOUNT / 2);
         assertEq(asset.balanceOf(PENALTY_RECEIVER), AMOUNT / 4, "50 % at the activation");
-        _fund(q, 1e6);
         vm.warp(e);
         uint256 before = asset.balanceOf(bob);
         vm.prank(bob);
@@ -1283,7 +1305,6 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         p.recoverERC20(address(asset), 1);
 
         // Every staker still exits in full after the recovery.
-        _fund(p, 1e6);
         vm.warp(end);
         vm.prank(alice);
         p.unstake();
@@ -1384,7 +1405,7 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         vm.warp(start + 15 days);
         vm.prank(bob);
         p.withdraw(AMOUNT);
-        _fund(p, 100e6);
+        _fund(p, TARGET);
         vm.warp(end);
         vm.prank(alice);
         uint256 reward = p.unstake();
@@ -1416,6 +1437,7 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(address(uint160(uint256(word18))), address(book), "bonusVault");
         assertEq(uint256(word18) >> 160, 0, "rewardsWaived byte untouched");
         assertEq(address(uint160(uint256(vm.load(address(p), _slot(19))))), PENALTY_RECEIVER, "penaltyReceiver");
+        assertEq(uint256(vm.load(address(p), _slot(20))), TARGET, "rewardTarget (appended after penaltyReceiver)");
     }
 
     /// @dev The bonus sits in the member `StakeInfo.weight` (+1 in the record), its old name kept.
@@ -1429,11 +1451,11 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         _stake(alice, AMOUNT);
         vm.store(address(p), _slot(18), vm.load(address(p), _slot(18)) | bytes32(uint256(1) << 160));
         assertEq(p.bonusVault(), address(book));
-        _fund(p, 10e6);
+        _fund(p, TARGET);
         vm.warp(end);
         uint256 before = asset.balanceOf(alice);
         vm.prank(alice);
-        assertEq(p.unstake(), 10e6, "the reward is paid");
+        assertEq(p.unstake(), TARGET, "the reward is paid");
         assertEq(asset.balanceOf(alice) - before, AMOUNT);
     }
 
@@ -1491,15 +1513,14 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(upgraded.penaltyReceiver(), address(0), "the appended member was never written");
 
         // The exits are broken: the penalty transfer to address zero reverts the early withdraw,
-        // and the unfunded reward reverts the unstake after the end.
+        // and the reward target was never written, so the payout rule is void (a zero target reads
+        // as funded).
         vm.prank(alice);
         vm.expectRevert();
         upgraded.withdraw(AMOUNT / 2);
-        vm.warp(end);
-        vm.prank(alice);
-        vm.expectRevert(bytes("Rewards not funded"));
-        upgraded.unstake();
         assertEq(upgraded.stakes(alice), AMOUNT, "the stake is still locked in");
+        assertEq(upgraded.rewardTarget(), 0, "the appended target was never written");
+        assertTrue(upgraded.rewardsFunded(), "a zero target makes the payout rule meaningless");
     }
 
     /// @dev UNSUPPORTED, pinned as a warning: a proxy running the MINIMAL pool (5b1174c, the code
@@ -1539,7 +1560,7 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         q.withdraw(AMOUNT);
         vm.warp(end);
         vm.prank(alice);
-        vm.expectRevert(bytes("Rewards not funded"));
+        vm.expectRevert(); // totalWeightedStaked underflows
         q.unstake();
         vm.prank(alice);
         vm.expectRevert(); // totalWeightedStaked underflows
@@ -1632,9 +1653,8 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(q.totalRewardsClaimed(), paid);
         assertEq(75_000e6 - paid, 2, "two micro-USDC of rounding stay in the pool");
         assertEq(usdcToken.balanceOf(address(q)), 2);
-        uint256 ownerBefore = usdcToken.balanceOf(address(this));
-        q.recoverExcessRewards();
-        assertEq(usdcToken.balanceOf(address(this)) - ownerBefore, 2);
+        vm.expectRevert(bytes("Nothing to recover"));
+        q.recoverExcessRewards(); // still counted as owed
     }
 
     /// @dev The curve: 50 % at the activation (day 0), 27.5 % on day 45, 5 % (rounded down) one
@@ -1852,117 +1872,231 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
 
     // ── Rewards ──
 
-    /// @dev Review fix of 2026-12-10: after the end only the FIRST funding is possible (a rescue
-    ///      for a late funding: nobody can have unstaked before it, `unstake` needs a funded pool).
-    ///      Before the end several fundings add up; at and after the end a second one reverts.
-    function test_AddRewards_AfterTheEndOnlyTheFirstFunding() public {
-        _fund(p, 1e6);
-        vm.warp(end - 1);
-        _fund(p, 2e6); // the last second of the window: still allowed
-        assertEq(p.totalRewards(), 3e6);
-        vm.warp(end);
-        usdcToken.approve(address(p), 1e6);
-        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardsAlreadyFunded.selector, 3e6, end));
+    /// @dev The owner's rule of 2026-12-10: the reward pool is filled up to its target, in any
+    ///      number of parts, before and after the end; never above it, never zero.
+    function test_AddRewards_UpToTheTargetInPartsBeforeAndAfterTheEnd() public {
+        vm.expectRevert(bytes("Amount must be > 0"));
+        p.addRewards(0);
+        usdcToken.approve(address(p), type(uint256).max);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardTargetExceeded.selector, TARGET + 1, TARGET));
+        p.addRewards(TARGET + 1);
+        vm.expectEmit(address(p));
+        emit WeightedStakingPoolV3.RewardsAdded(40e6, 40e6);
+        p.addRewards(40e6);
+        assertFalse(p.rewardsFunded());
+        vm.warp(end + 3 days);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardTargetExceeded.selector, TARGET + 1, TARGET));
+        p.addRewards(60e6 + 1);
+        p.addRewards(59e6);
+        assertFalse(p.rewardsFunded(), "99 of 100");
+        vm.expectEmit(address(p));
+        emit WeightedStakingPoolV3.RewardsAdded(1e6, TARGET);
         p.addRewards(1e6);
-        vm.warp(end + 30 days);
-        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardsAlreadyFunded.selector, 3e6, end));
-        p.addRewards(1e6);
+        assertTrue(p.rewardsFunded());
+        assertEq(p.totalRewards(), TARGET);
+        assertEq(usdcToken.balanceOf(address(p)), TARGET);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardTargetExceeded.selector, TARGET + 1, TARGET));
+        p.addRewards(1);
     }
 
-    /// @dev A pool never funded before its end takes ONE late funding, and the wallets share it in
-    ///      full (the review's example: no late reward can be split unfairly).
-    function test_AddRewards_ALateFirstFundingIsSharedInFull() public {
+    /// @dev The owner's three cases on the worked example (75,000 USDC target, 90 days): with 1 USDC
+    ///      and with 74,999 USDC in the pool `unstake` returns the principal and pays no USDC, and
+    ///      `claimReward` reverts. Once the pool reaches 75,000 a wallet that already took its
+    ///      principal claims its exact share, a wallet still staked gets both from `unstake`, and the
+    ///      shares are those of a pool funded in full from the start.
+    function test_RewardTarget_TheOwnersThreeCases() public {
+        (WeightedStakingPoolV3 q, V3BonusVault b, uint256 s, uint256 e) = _campaign90();
+        vm.prank(stranger);
+        asset.approve(address(q), type(uint256).max);
+        vm.warp(s);
+        vm.startPrank(carol);
+        q.stakeFor(alice, 100e18);
+        b.reserve(alice, 10e18, uint64(e), 1);
+        vm.stopPrank();
+        _stakeOn(q, bob, 100e18);
+        vm.warp(s + 61 * DAY);
+        _stakeOn(q, stranger, 100e18);
+
+        _fund(q, 1e6);
+        vm.warp(e);
+        bytes memory notFunded = abi.encodeWithSelector(WeightedStakingPoolV3.RewardsNotFunded.selector, 1e6, 75_000e6);
+        vm.prank(alice);
+        vm.expectRevert(notFunded);
+        q.claimReward();
+        uint256 aliceAsset = asset.balanceOf(alice);
+        uint256 aliceUsdc = usdcToken.balanceOf(alice);
+        uint256 aliceWeight = q.getUserWeight(alice);
+        uint256 total = q.getTotalEffectiveWeight();
+        vm.expectEmit(address(q));
+        emit WeightedStakingPoolV3.Unstaked(alice, 100e18, 0, 0, aliceWeight, total);
+        vm.prank(alice);
+        assertEq(q.unstake(), 0, "1 USDC: the principal only");
+        assertEq(asset.balanceOf(alice) - aliceAsset, 100e18);
+        assertEq(usdcToken.balanceOf(alice), aliceUsdc, "no USDC");
+        assertEq(q.getUserWeight(alice), aliceWeight, "the claim is kept");
+
+        _fund(q, 74_998e6);
+        assertEq(q.totalRewards(), 74_999e6);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardsNotFunded.selector, 74_999e6, 75_000e6));
+        q.claimReward();
+        vm.prank(bob);
+        assertEq(q.unstake(), 0, "74,999 USDC: the principal only");
+        assertEq(usdcToken.balanceOf(address(q)), 74_999e6, "the USDC is locked, not lost");
+
+        _fund(q, 1e6);
+        assertTrue(q.rewardsFunded());
+        assertEq(q.getTotalEffectiveWeight(), total, "the denominator never moved");
+        vm.expectEmit(address(q));
+        emit WeightedStakingPoolV3.RewardClaimed(alice, 33_370_786_516, aliceWeight, total);
+        vm.prank(alice);
+        assertEq(q.claimReward(), 33_370_786_516, "X: the share of a pool funded from the start");
+        vm.prank(bob);
+        assertEq(q.claimReward(), 31_853_932_584, "Y");
+        uint256 zUsdc = usdcToken.balanceOf(stranger);
+        vm.prank(stranger);
+        assertEq(q.unstake(), 9_775_280_898, "Z, still staked: principal and reward in one call");
+        assertEq(usdcToken.balanceOf(stranger) - zUsdc, 9_775_280_898);
+        assertEq(q.totalRewardsClaimed(), 33_370_786_516 + 31_853_932_584 + 9_775_280_898);
+
+        vm.prank(alice);
+        vm.expectRevert(bytes("Nothing to claim"));
+        q.claimReward();
+        vm.prank(stranger);
+        vm.expectRevert(bytes("Nothing to claim"));
+        q.claimReward();
+    }
+
+    /// @dev No double payment in any order: claim then unstake, unstake then claim, emergency then
+    ///      claim, and each second call pays nothing.
+    function test_RewardTarget_NoDoublePaymentInAnyOrder() public {
         vm.warp(start);
         _stakeFor(alice, AMOUNT);
         _stakeFor(bob, AMOUNT);
-        vm.warp(end + 1 days);
+        _stakeFor(stranger, 2 * AMOUNT);
+        _fund(p, TARGET);
+        vm.warp(end);
+        // alice: claim first (still staked), then unstake: the principal and no second reward.
         vm.prank(alice);
-        vm.expectRevert(bytes("Rewards not funded"));
-        p.unstake();
-        _fund(p, 75_000e6);
+        assertEq(p.claimReward(), 25e6);
+        assertEq(p.stakes(alice), AMOUNT, "claimReward leaves the principal");
+        uint256 aliceUsdc = usdcToken.balanceOf(alice);
         vm.prank(alice);
-        assertEq(p.unstake(), 37_500e6);
-        usdcToken.approve(address(p), 1);
-        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardsAlreadyFunded.selector, 75_000e6, end));
-        p.addRewards(1);
+        assertEq(p.unstake(), 0, "no second reward");
+        assertEq(usdcToken.balanceOf(alice), aliceUsdc);
+        // bob: unstake (funded: principal and reward), then claim: nothing.
         vm.prank(bob);
-        assertEq(p.unstake(), 37_500e6);
+        assertEq(p.unstake(), 25e6);
+        vm.prank(bob);
+        vm.expectRevert(bytes("Nothing to claim"));
+        p.claimReward();
+        // stranger: emergency (principal only, claim kept), then claim once.
+        uint256 sUsdc = usdcToken.balanceOf(stranger);
+        vm.prank(stranger);
+        p.emergencyUnstake();
+        assertEq(usdcToken.balanceOf(stranger), sUsdc, "emergency pays no USDC");
+        vm.prank(stranger);
+        assertEq(p.claimReward(), 50e6, "the emergency leaver keeps its claim");
+        vm.prank(stranger);
+        vm.expectRevert(bytes("Nothing to claim"));
+        p.claimReward();
+        assertEq(p.totalRewardsClaimed(), TARGET);
         assertEq(usdcToken.balanceOf(address(p)), 0);
     }
 
-    function test_AddRewards_PullsFromTheOwnerAndAddsUp() public {
-        vm.expectRevert(bytes("Amount must be > 0"));
-        p.addRewards(0);
-        usdcToken.approve(address(p), 300e6);
-        vm.expectEmit(address(p));
-        emit WeightedStakingPoolV3.RewardsAdded(100e6, 100e6);
-        p.addRewards(100e6);
-        vm.expectEmit(address(p));
-        emit WeightedStakingPoolV3.RewardsAdded(200e6, 300e6);
-        p.addRewards(200e6);
-        assertEq(p.totalRewards(), 300e6);
-        assertEq(usdcToken.balanceOf(address(p)), 300e6);
+    function test_ClaimReward_Rejections() public {
+        _stakeFor(alice, AMOUNT);
+        _fund(p, TARGET);
+        vm.prank(alice);
+        vm.expectRevert(bytes("Pool not ended yet"));
+        p.claimReward();
+        vm.warp(end);
+        vm.prank(stranger);
+        vm.expectRevert(bytes("Nothing to claim"));
+        p.claimReward();
     }
 
-    /// @dev Three equal weights share 100 micro-USDC: 33 each, rounded down, 1 left for the owner.
+    /// @dev Three equal weights share 100 USDC: 33.333333 each, rounded down; one unit stays
+    ///      locked for good (it is still counted as owed: `totalRewards - totalRewardsClaimed`).
     function test_Unstake_RewardRoundsDown() public {
         vm.warp(start);
         _stakeFor(alice, AMOUNT);
         _stakeFor(bob, AMOUNT);
         _stakeFor(stranger, AMOUNT);
-        _fund(p, 100);
+        _fund(p, TARGET);
         vm.warp(end);
-        assertEq(p.getPendingReward(alice), 33);
+        assertEq(p.getPendingReward(alice), 33_333_333);
         vm.prank(alice);
-        assertEq(p.unstake(), 33);
+        assertEq(p.unstake(), 33_333_333);
         vm.prank(bob);
-        assertEq(p.unstake(), 33);
+        assertEq(p.unstake(), 33_333_333);
         vm.prank(stranger);
-        assertEq(p.unstake(), 33);
-        assertEq(p.totalRewardsClaimed(), 99);
+        assertEq(p.unstake(), 33_333_333);
+        assertEq(p.totalRewardsClaimed(), 99_999_999);
+        assertEq(usdcToken.balanceOf(address(p)), 1);
+        vm.expectRevert(bytes("Nothing to recover"));
         p.recoverExcessRewards();
-        assertEq(usdcToken.balanceOf(address(p)), 0);
     }
 
-    /// @dev `emergencyUnstake` pays the principal only and forfeits nothing: its share stays in the
-    ///      denominator, the other wallet gets its own share only, and the owner recovers the rest.
-    function test_EmergencyUnstake_KeepsItsWeightInTheDenominator() public {
+    /// @dev `emergencyUnstake` pays the principal only and forfeits nothing: the wallet keeps its
+    ///      claim, the other wallet gets its own share, nothing is left over.
+    function test_EmergencyUnstake_KeepsItsClaim() public {
         vm.warp(start);
         _stakeFor(alice, AMOUNT);
         _stakeFor(bob, AMOUNT);
-        _fund(p, 1_000e6);
+        _fund(p, TARGET);
         vm.warp(end);
         uint256 total = p.getTotalEffectiveWeight();
+        uint256 weight = p.getUserWeight(alice);
         uint256 usdcBefore = usdcToken.balanceOf(alice);
         vm.prank(alice);
         p.emergencyUnstake();
         assertEq(usdcToken.balanceOf(alice), usdcBefore, "no reward");
         assertEq(p.getTotalEffectiveWeight(), total, "nothing forfeited");
         assertEq(p.totalForfeitedWeight(), 0);
-        assertEq(p.getUserWeight(alice), 0);
+        assertEq(p.getUserWeight(alice), weight, "the claim is kept");
         vm.expectRevert(bytes("Nothing to recover"));
-        p.recoverExcessRewards(); // bob is still owed the whole outstanding pool
-        vm.prank(bob);
-        assertEq(p.unstake(), 500e6, "half, not all");
-        uint256 ownerBefore = usdcToken.balanceOf(address(this));
         p.recoverExcessRewards();
-        assertEq(usdcToken.balanceOf(address(this)) - ownerBefore, 500e6);
+        vm.prank(bob);
+        assertEq(p.unstake(), 50e6, "half");
+        vm.prank(alice);
+        assertEq(p.claimReward(), 50e6, "half");
+        assertEq(usdcToken.balanceOf(address(p)), 0);
     }
 
-    /// @dev While wallets are still staked after the end, only the balance above the outstanding
-    ///      rewards can be recovered.
+    /// @dev After the end only the balance above what is still owed (`totalRewards -
+    ///      totalRewardsClaimed`) can be recovered, funded or not, staked or already left.
     function test_RecoverExcessRewards_OnlyAboveTheOutstanding() public {
         vm.warp(start);
         _stakeFor(alice, AMOUNT);
-        _fund(p, 100e6);
+        _fund(p, TARGET);
         vm.expectRevert(bytes("Pool not ended yet"));
         p.recoverExcessRewards();
         vm.warp(end);
         usdcToken.transfer(address(p), 7e6); // a plain transfer on top of the pool
         p.recoverExcessRewards();
-        assertEq(usdcToken.balanceOf(address(p)), 100e6);
+        assertEq(usdcToken.balanceOf(address(p)), TARGET);
         vm.prank(alice);
-        assertEq(p.unstake(), 100e6);
+        assertEq(p.unstake(), TARGET);
+        vm.expectRevert(bytes("Nothing to recover"));
+        p.recoverExcessRewards();
+    }
+
+    /// @dev Before the target, a wallet that took its principal still has the whole locked pool
+    ///      owed to it: nothing of it is recoverable.
+    function test_RecoverExcessRewards_ProtectsALockedPoolAfterTheWalletsLeft() public {
+        vm.warp(start);
+        _stakeFor(alice, AMOUNT);
+        _fund(p, 60e6);
+        vm.warp(end);
+        vm.prank(alice);
+        assertEq(p.unstake(), 0);
+        assertEq(p.totalStaked(), 0);
+        vm.expectRevert(bytes("Nothing to recover"));
+        p.recoverExcessRewards();
+        _fund(p, 40e6);
+        vm.prank(alice);
+        assertEq(p.claimReward(), TARGET);
     }
 
     /// @dev The views mid-window: weight, total, pending reward.
@@ -1970,12 +2104,12 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         vm.warp(start);
         _stakeFor(alice, 300e18);
         _stakeFor(bob, 100e18);
-        _fund(p, 400e6);
+        _fund(p, TARGET);
         vm.warp(start + 10 days);
         assertEq(p.getUserWeight(alice), 300e18 * 10 days);
         assertEq(p.getTotalEffectiveWeight(), 400e18 * 10 days);
-        assertEq(p.getPendingReward(alice), 300e6);
-        assertEq(p.getPendingReward(bob), 100e6);
+        assertEq(p.getPendingReward(alice), 75e6);
+        assertEq(p.getPendingReward(bob), 25e6);
         assertEq(p.getPendingReward(stranger), 0);
         assertEq(p.getCurrentPenalty(stranger), 0);
     }

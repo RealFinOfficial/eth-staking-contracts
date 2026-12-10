@@ -29,8 +29,10 @@ const lpTimelock = require("./lp-timelock");
 //                      entry. The pool's owner() must be exactly this timelock and no ownership
 //                      handover may be pending, or the script stops
 //
-// Since the review fix of 2026-12-10 `addRewards` accepts, at or after the pool's end, only the
-// FIRST funding (`RewardsAlreadyFunded`); the script refuses to build a batch that would revert so.
+// The owner's rule of 2026-12-10: the pool pays its USDC only once it holds its FULL target
+// (`rewardTarget()`, 75,000 USDC on mainnet), and `addRewards` never goes above it
+// (`RewardTargetExceeded`). The funding may come in parts, before or after the end. The script
+// prints the target, the funded total and what is still missing, and refuses an amount above it.
 //   V3_BATCH_FILE      where to write the batch; default a file in the OS temp dir
 //
 //     V3_REWARD_AMOUNT=75000 npx hardhat run scripts/v3-add-rewards-batch.js --network avalanche-fuji
@@ -41,6 +43,7 @@ const POOL_ABI = [
   "function rewardToken() view returns (address)",
   "function endEpoch() view returns (uint256)",
   "function totalRewards() view returns (uint256)",
+  "function rewardTarget() view returns (uint256)",
 ];
 const TOKEN_ABI = [
   "function decimals() view returns (uint8)",
@@ -98,20 +101,35 @@ async function buildAddRewards({ poolAddress, timelockAddress, wholeAmount, prov
         "more before the batch executes, or the batch reverts"
     );
   }
-  const now = BigInt((await provider.getBlock("latest")).timestamp);
-  const end = await pool.endEpoch();
-  const already = await pool.totalRewards();
-  if (now >= end && already > 0n) {
+  const target = await pool.rewardTarget();
+  const funded = await pool.totalRewards();
+  const missing = target > funded ? target - funded : 0n;
+  if (amount > missing) {
     throw new Error(
-      `The pool ${poolAddress} has ended (endEpoch ${end}) and already holds a reward pool of ` +
-        `${hre.ethers.formatUnits(already, decimals)}: after the end only the first funding is accepted ` +
-        "(RewardsAlreadyFunded). No batch was written"
+      `The amount ${hre.ethers.formatUnits(amount, decimals)} is above what is still missing to the reward ` +
+        `target: target ${hre.ethers.formatUnits(target, decimals)}, funded ${hre.ethers.formatUnits(funded, decimals)}, ` +
+        `missing ${hre.ethers.formatUnits(missing, decimals)} (addRewards would revert RewardTargetExceeded). No batch was written`
     );
   }
-  if (now >= end) {
-    warnings.push("The pool has already ended: this is the one late funding it accepts, schedule it once");
+  if (amount < missing) {
+    warnings.push(
+      `After this batch ${hre.ethers.formatUnits(missing - amount, decimals)} is still missing to the target: no ` +
+        "USDC is paid to anyone until the pool holds its full target"
+    );
   }
-  return { ops, batch, timelock, rewardToken, decimals, amount, warnings, symbol: await token.symbol() };
+  return {
+    ops,
+    batch,
+    timelock,
+    rewardToken,
+    decimals,
+    amount,
+    target,
+    funded,
+    missing,
+    warnings,
+    symbol: await token.symbol(),
+  };
 }
 
 async function main() {
@@ -136,6 +154,8 @@ async function main() {
   console.log(`Timelock:      ${result.timelock} (the pool's owner, the caller of addRewards)`);
   console.log(`Reward token:  ${result.rewardToken} (${result.symbol}, ${result.decimals} decimals)`);
   console.log(`Amount:        ${raw} = ${result.amount} base units`);
+  const fmt = (v) => hre.ethers.formatUnits(v, result.decimals);
+  console.log(`Reward target: ${fmt(result.target)}; funded ${fmt(result.funded)}; missing ${fmt(result.missing)}`);
   console.log(`\n── The timelock batch (${result.batch.calls.length} calls, id ${result.batch.id}) ──`);
   for (const call of result.batch.calls) console.log(`  ${lpTimelock.describeCall(call)}`);
   for (const w of result.warnings) console.log(`\nWARNING: ${w}`);

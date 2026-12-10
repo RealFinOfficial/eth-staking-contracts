@@ -78,7 +78,7 @@ async function deployWorld() {
   const poolV3 = await deployProxy(
     "WeightedStakingPoolV3",
     [],
-    [owner.address, assetAddr, usdcAddr, now, v3End, signer.address, PENALTY_RECEIVER],
+    [owner.address, assetAddr, usdcAddr, now, v3End, signer.address, PENALTY_RECEIVER, 75_000n * 10n ** 6n],
     owner
   );
   const bonusVault = await deployProxy(

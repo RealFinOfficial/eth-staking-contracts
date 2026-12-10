@@ -374,6 +374,7 @@ RUN("staking v3 transition on a Sepolia fork", function () {
       asset: assetAddr,
       usdc: P.usdc.address,
       rewardToken: P.usdc.address,
+      rewardTarget: "1000", // the whole pool this suite funds: the reward is paid only at the target
       lpVault: await vault.getAddress(),
       timelock: await timelock.getAddress(),
       twapWindow: 300,

@@ -19,7 +19,7 @@ const lpTimelock = require("./lp-timelock");
 //   1. config and the on-chain checks: the LP vault's pool pair must be exactly {V3_ASSET, V3_USDC},
 //      the activation must be before the end, the end in the future
 //   2. `WeightedStakingPoolV3` + `LPProxy`, `initialize(deployer, $ASSET, rewardToken, activation,
-//      end, stakeSigner, penaltyReceiver)` — Road to Mainnet Staking (2026-12-10): it holds the
+//      end, stakeSigner, penaltyReceiver, rewardTarget)` — Road to Mainnet Staking (2026-12-10): it holds the
 //      $ASSET principal for the window, splits the USDC reward pool by (principal + loyalty bonus)
 //      x time, and sends the early-withdrawal penalty (50 % falling to 5 %) to `penaltyReceiver`.
 //      `stakeSigner` signs the backend's `StakeVoucher(address user,uint256 nonce,uint256 deadline)`
@@ -85,6 +85,9 @@ const lpTimelock = require("./lp-timelock");
 //   V3_STAKE_SIGNER           required: the v3 pool's StakeVoucher signer (a backend key)
 //   V3_PENALTY_RECEIVER       required: the receiver of the early-withdrawal penalty (in $ASSET)
 //   V3_REWARD_TOKEN           the reward pool's token; default V3_USDC
+//   V3_REWARD_TARGET          required: the full reward pool in whole tokens of the reward token
+//                             (75000 for 75,000 USDC on mainnet), converted with its decimals read on
+//                             chain. No USDC is paid to anyone before the pool holds exactly this
 //   V3_MIGRATOR_SIGNER        the TransitionVoucher signer; defaults to V3_STAKE_SIGNER
 //   V3_ASSET / V3_USDC        default: the LPZapper entry's `asset` / `usdc` in deployments.json
 //   V3_LP_VAULT               default: the LPStakingVault entry
@@ -168,6 +171,28 @@ function readInteger(name, fallback) {
   return Number(raw);
 }
 
+/** A positive amount in whole tokens ("75000", "10.5"), kept as text until the decimals are read. */
+function readWholeAmount(name) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") throw new Error(`Set ${name}`);
+  if (!/^[0-9]+(\.[0-9]+)?$/.test(raw) || !/[1-9]/.test(raw)) {
+    throw new Error(`${name} must be a positive amount in whole tokens, e.g. 75000 — got ${raw}`);
+  }
+  return raw;
+}
+
+/** `config.rewardTarget` (whole tokens) in base units of the reward token, decimals read on chain. */
+async function rewardTargetUnits(config) {
+  const token = new hre.ethers.Contract(
+    config.rewardToken,
+    ["function decimals() view returns (uint8)"],
+    hre.ethers.provider
+  );
+  const units = hre.ethers.parseUnits(String(config.rewardTarget), Number(await token.decimals()));
+  if (units === 0n) throw new Error(`The reward target ${config.rewardTarget} is zero in base units`);
+  return units;
+}
+
 /** The configuration, from the environment and the registry. Pure apart from the registry read. */
 function readConfig(chainId) {
   const registry = pools.readRegistry()[String(chainId)] || {};
@@ -183,6 +208,7 @@ function readConfig(chainId) {
     asset: readAddress("V3_ASSET", zapper.asset),
     usdc,
     rewardToken: readAddress("V3_REWARD_TOKEN", usdc),
+    rewardTarget: readWholeAmount("V3_REWARD_TARGET"),
     lpVault: readAddress("V3_LP_VAULT", registry.LPStakingVault && registry.LPStakingVault.address),
     timelock: readAddress("V3_TIMELOCK", registry.TimelockController && registry.TimelockController.address),
     twapWindow: readInteger("V3_TWAP_WINDOW", 300),
@@ -291,6 +317,7 @@ async function recordedProxy(chainId, kind) {
 const POOL_REWARD_ABI = [
   "function rewardToken() view returns (address)",
   "function penaltyReceiver() view returns (address)",
+  "function rewardTarget() view returns (uint256)",
 ];
 
 /**
@@ -307,12 +334,14 @@ async function checkRecordedPool(address, config) {
     "other v3 entries) from deployments.json to deploy a fresh set.";
   let rewardToken;
   let penaltyReceiver;
+  let rewardTarget;
   try {
     rewardToken = hre.ethers.getAddress(await pool.rewardToken());
     penaltyReceiver = hre.ethers.getAddress(await pool.penaltyReceiver());
+    rewardTarget = await pool.rewardTarget();
   } catch (error) {
     throw new Error(
-      `The recorded ${POOL_KIND} ${address} does not answer rewardToken() / penaltyReceiver(): it runs an ` +
+      `The recorded ${POOL_KIND} ${address} does not answer rewardToken() / penaltyReceiver() / rewardTarget(): it runs an ` +
         `earlier implementation without the reward pool. ${remove}`
     );
   }
@@ -327,6 +356,14 @@ async function checkRecordedPool(address, config) {
       `The recorded ${POOL_KIND} ${address} has the reward token ${rewardToken} and the penalty receiver ` +
         `${penaltyReceiver}, not this run's ${config.rewardToken} and ${config.penaltyReceiver} (both are ` +
         `fixed at its initialization). Run with those values, or ${remove.charAt(0).toLowerCase()}${remove.slice(1)}`
+    );
+  }
+  const target = await rewardTargetUnits(config);
+  if (rewardTarget !== target) {
+    throw new Error(
+      `The recorded ${POOL_KIND} ${address} has the reward target ${rewardTarget} base units, not this run's ` +
+        `${target} (V3_REWARD_TARGET ${config.rewardTarget}; fixed at its initialization). Run with that value, or ` +
+        `${remove.charAt(0).toLowerCase()}${remove.slice(1)}`
     );
   }
 }
@@ -390,6 +427,7 @@ async function deployReceiver({ chainId, deployer, config, migrator }) {
 }
 
 async function deployPool({ chainId, deployer, config }) {
+  const rewardTarget = await rewardTargetUnits(config);
   const pool = await deployProxyPair(
     POOL_KIND,
     [],
@@ -401,6 +439,7 @@ async function deployPool({ chainId, deployer, config }) {
       config.endEpoch,
       config.stakeSigner,
       config.penaltyReceiver,
+      rewardTarget,
     ],
     deployer
   );
@@ -415,6 +454,7 @@ async function deployPool({ chainId, deployer, config }) {
     endEpoch: config.endEpoch,
     signer: config.stakeSigner,
     penaltyReceiver: config.penaltyReceiver,
+    rewardTarget: rewardTarget.toString(),
     owner: deployer.address,
   });
   return pool;
@@ -683,6 +723,7 @@ async function main() {
   console.log(`Stake signer:       ${config.stakeSigner}`);
   console.log(`Reward token:       ${config.rewardToken} (the reward pool goes in after the batch, through the timelock)`);
   console.log(`Penalty receiver:   ${config.penaltyReceiver}`);
+  console.log(`Reward target:      ${config.rewardTarget} whole tokens (no USDC is paid before the pool holds it)`);
   console.log(`Migrator signer:    ${config.migratorSigner}`);
   console.log(`Swap guard:         ${config.twapWindow} s / ${config.maxDeviationTicks} ticks`);
   console.log(`Valuation window:   ${config.valuationWindow} s`);

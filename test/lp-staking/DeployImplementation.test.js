@@ -787,6 +787,7 @@ describe("deploy-implementation.js", function () {
         now + 90n * 86400n,
         voucherSigner.address,
         "0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a",
+        75_000n * 10n ** 6n,
       ]);
       const proxy = await (await ethers.getContractFactory("LPProxy", deployer)).deploy(await impl.getAddress(), init);
       return ethers.getContractAt("WeightedStakingPoolV3", await proxy.getAddress(), deployer);

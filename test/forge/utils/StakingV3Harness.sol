@@ -46,6 +46,10 @@ abstract contract StakingV3Harness is ApeBondHarness {
     /// @dev The early-withdrawal penalty receiver every harness pool is initialized with (the
     ///      address of the earlier campaign's `PENALTY_RECEIVER`).
     address internal constant PENALTY_RECEIVER = 0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a;
+    /// @dev The reward target of the pools {_deployPoolV3} deploys (the owner's rule of 2026-12-10:
+    ///      the USDC is paid only once the pool holds exactly this). A suite may set another one
+    ///      before it deploys.
+    uint256 internal rewardTarget = 75_000e6;
 
     WeightedStakingPoolV3 internal poolV3;
     V3BonusVault internal bonusVault;
@@ -81,12 +85,19 @@ abstract contract StakingV3Harness is ApeBondHarness {
     }
 
     function _deployPoolV3(address staking, uint256 start, uint256 end) internal returns (WeightedStakingPoolV3) {
+        return _deployPoolV3Target(staking, start, end, rewardTarget);
+    }
+
+    function _deployPoolV3Target(address staking, uint256 start, uint256 end, uint256 target)
+        internal
+        returns (WeightedStakingPoolV3)
+    {
         WeightedStakingPoolV3 impl = new WeightedStakingPoolV3();
         LPProxy proxy = new LPProxy(
             address(impl),
             abi.encodeCall(
                 WeightedStakingPoolV3.initialize,
-                (address(this), staking, address(usdcToken), start, end, voucherSigner, PENALTY_RECEIVER)
+                (address(this), staking, address(usdcToken), start, end, voucherSigner, PENALTY_RECEIVER, target)
             )
         );
         return WeightedStakingPoolV3(address(proxy));

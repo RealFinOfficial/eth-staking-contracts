@@ -52,6 +52,7 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       asset: await w.asset.getAddress(),
       usdc: await w.usdc.getAddress(),
       rewardToken: await w.usdc.getAddress(),
+      rewardTarget: "75000",
       lpVault: await w.vault.getAddress(),
       timelock: w.carol.address, // a plain account stands in for the timelock
       twapWindow: 300,
@@ -120,6 +121,8 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       .WeightedStakingPoolV3;
     expect(recordedPool.rewardToken).to.equal(config.rewardToken);
     expect(recordedPool.penaltyReceiver).to.equal(PENALTY_RECEIVER);
+    expect(recordedPool.rewardTarget).to.equal((75_000n * 10n ** 6n).toString());
+    expect(await pool.rewardTarget()).to.equal(75_000n * 10n ** 6n);
 
     const carolUsdc = await w.usdc.balanceOf(w.carol.address);
     if (carolUsdc > 0n) await (await w.usdc.connect(w.carol).transfer(w.owner.address, carolUsdc)).wait();
@@ -131,11 +134,22 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       `approve@${config.rewardToken}`,
       `addRewards@${result.addresses.pool}`,
     ]);
+    expect(short.target).to.equal(75_000n * 10n ** 6n);
+    expect(short.missing).to.equal(75_000n * 10n ** 6n);
     await (await w.usdc.connect(w.owner).transfer(w.carol.address, short.amount)).wait();
-    const funded = await buildAddRewards({ poolAddress: result.addresses.pool, timelockAddress: w.carol.address, wholeAmount: "75000" });
+    // The owner's rule: the pool is funded in parts, up to the target and never above it.
+    const part = await buildAddRewards({ poolAddress: result.addresses.pool, timelockAddress: w.carol.address, wholeAmount: "74999" });
+    expect(part.warnings.join(" ")).to.match(/1\.0 is still missing to the target/);
+    for (const c of part.batch.calls) await (await w.carol.sendTransaction({ to: c.target, data: c.data })).wait();
+    expect(await pool.rewardsFunded()).to.equal(false);
+    await expect(
+      buildAddRewards({ poolAddress: result.addresses.pool, timelockAddress: w.carol.address, wholeAmount: "2" })
+    ).to.be.rejectedWith(/above what is still missing to the reward target.*missing 1\.0/s);
+    const funded = await buildAddRewards({ poolAddress: result.addresses.pool, timelockAddress: w.carol.address, wholeAmount: "1" });
     expect(funded.warnings).to.have.length(0);
     for (const c of funded.batch.calls) await (await w.carol.sendTransaction({ to: c.target, data: c.data })).wait();
     expect(await pool.totalRewards()).to.equal(75_000n * 10n ** 6n);
+    expect(await pool.rewardsFunded()).to.equal(true);
     expect(await w.usdc.balanceOf(result.addresses.pool)).to.equal(75_000n * 10n ** 6n);
 
     // Review fixes of 2026-12-10: the owner must be the recorded timelock, with no pending handover,
@@ -152,12 +166,8 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       /pending owner/
     );
     await (await pool.connect(w.carol).transferOwnership(ethers.ZeroAddress)).wait();
-    const before = await buildAddRewards({ poolAddress, timelockAddress: w.carol.address, wholeAmount: "1" });
-    expect(before.batch.calls).to.have.length(2, "a second funding before the end is allowed");
-    await ethers.provider.send("evm_setNextBlockTimestamp", [config.endEpoch]);
-    await ethers.provider.send("evm_mine", []);
     await expect(buildAddRewards({ poolAddress, timelockAddress: w.carol.address, wholeAmount: "1" })).to.be.rejectedWith(
-      /only the first funding is accepted/
+      /missing 0\.0/
     );
   });
 
@@ -229,6 +239,9 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
     await expect(
       script.deployContracts({ chainId: 31337, deployer: w.owner, config: { ...config, rewardToken: w.alice.address } })
     ).to.be.rejectedWith(/not this run's/);
+    await expect(
+      script.deployContracts({ chainId: 31337, deployer: w.owner, config: { ...config, rewardTarget: "74999" } })
+    ).to.be.rejectedWith(/reward target 75000000000 base units, not this run's 74999000000/);
   });
 
   it("a rerun refuses a recorded staking contract that is not on the reward revision", async function () {
@@ -239,7 +252,7 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       JSON.stringify({ 31337: { WeightedStakingPoolV3: { address: config.lpVault } } }, null, 2)
     );
     await expect(script.deployStakingV3({ config, deployer: w.owner })).to.be.rejectedWith(
-      /does not answer rewardToken\(\) \/ penaltyReceiver\(\).*NEW staking contract/s
+      /does not answer rewardToken\(\) \/ penaltyReceiver\(\) \/ rewardTarget\(\).*NEW staking contract/s
     );
     await expect(script.checkRecordedPool(config.lpVault, config)).to.be.rejectedWith(/earlier implementation/);
   });
@@ -297,8 +310,14 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
       delete process.env.V3_MIGRATOR_IMPLEMENTATION;
       delete process.env.V3_PENALTY_RECEIVER;
       delete process.env.V3_REWARD_TOKEN;
+      delete process.env.V3_REWARD_TARGET;
       expect(() => script.readConfig(31337)).to.throw(/V3_PENALTY_RECEIVER/);
       process.env.V3_PENALTY_RECEIVER = PENALTY_RECEIVER;
+      expect(() => script.readConfig(31337)).to.throw(/Set V3_REWARD_TARGET/);
+      process.env.V3_REWARD_TARGET = "0";
+      expect(() => script.readConfig(31337)).to.throw(/positive amount/);
+      process.env.V3_REWARD_TARGET = "75000";
+      expect(script.readConfig(31337).rewardTarget).to.equal("75000");
       expect(script.readConfig(31337).rewardToken).to.equal(config.usdc, "the reward token defaults to V3_USDC");
       expect(script.readConfig(31337).penaltyReceiver).to.equal(PENALTY_RECEIVER);
       process.env.V3_REWARD_TOKEN = config.asset;

@@ -43,7 +43,8 @@ interface IFiatToken {
  *         `scripts/deploy-staking-v3.js` wires them (the scripts are JavaScript and cannot run inside
  *         Forge; their in-process run is test/staking-v3/DeployTransition.test.js), and every route:
  *           route 1   10,000 $ASSET and 2 USDC, then a top-up
- *           route 2   a first part below the matching amount (refused), then the completion
+ *           route 2   a first part below the matching amount (refused), then the completion, an
+ *                     $ASSET top-up and a USDC top-up swapped on the real pool (2026-12-10)
  *           route 3   two parts
  *           release   the holder takes its tokens back
  *           3 % floor a swap the swap limit refuses, the tokens wait
@@ -279,6 +280,19 @@ contract TransitionFujiForkTest is TransitionHarness {
         _advance();
         _payAsset(bob, R2, 7e18);
         _deliverMeasured(bob, R2, 1_000e18, 5e6, "gas deliver route 2, top-up:");
+        // The top-up of 2026-12-10: a later route-2 part with USDC is swapped on the real pool and
+        // staked, under the voucher's raised USDC limit (5 + 0.1 USDC); no second position.
+        _advance();
+        _payUsdc(bob, R2, 0.1e6);
+        uint256 bobStaked = poolV3.stakes(bob);
+        ITransitionMigrator.DeliveryResult memory t2 = _deliverMeasured(
+            bob, R2, 1_000e18, 5.1e6, "gas deliver route 2, USDC top-up (swap 0.1 USDC on the real pool):"
+        );
+        assertGt(t2.assetBought, 0, "bought on the real pool");
+        assertEq(t2.staked, t2.assetBought);
+        assertEq(t2.lpTokenId, 0, "no second position");
+        assertEq(poolV3.stakes(bob), bobStaked + t2.staked);
+        assertEq(IERC20(USDC).balanceOf(_at(bob, R2)), 0);
 
         // Route 3 in two parts.
         _advance();

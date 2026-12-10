@@ -373,6 +373,8 @@ const actions = {
     }
     if (reward) {
       out.v3TotalRewards = (await ctx.poolV3.totalRewards()).toString();
+      out.v3RewardTarget = (await ctx.poolV3.rewardTarget()).toString();
+      out.v3RewardsFunded = await ctx.poolV3.rewardsFunded(); // no USDC is paid before the target
       out.v3TotalEffectiveWeight = (await ctx.poolV3.getTotalEffectiveWeight()).toString();
       out.v3PenaltyPctNow = (await ctx.poolV3.getCurrentPenaltyPct()).toString();
     }

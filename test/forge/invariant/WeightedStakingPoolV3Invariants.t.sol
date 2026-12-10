@@ -13,7 +13,9 @@ import {MockERC20Permit} from "../../../contracts/lp-staking/mocks/MockERC20Perm
  *         and its real `V3BonusVault`, with a stand-in migrator that delivers (an optional burn
  *         time, `stakeFor`, the route bonus through the vault's `reserve`), direct stakes behind
  *         the pool's voucher (their own 5 % bonus), early withdrawals (penalty and forfeiture),
- *         funding of the reward pool, clock warps, and `unstake` / `emergencyUnstake` after the end.
+ *         funding of the reward pool in parts up to its target, clock warps, and `unstake`,
+ *         `emergencyUnstake` and `claimReward` after the end (the owner's rule of 2026-12-10: no
+ *         USDC before the target is reached, every claim kept).
  */
 contract WeightedStakingPoolV3Handler is Test {
     WeightedStakingPoolV3 internal immutable pool;
@@ -27,8 +29,11 @@ contract WeightedStakingPoolV3Handler is Test {
     address[3] public users;
     /// @dev The wallets that left after the end (`unstake` or `emergencyUnstake`).
     mapping(address => bool) public exited;
-    /// @dev The weight the wallets held when they left after the end: it stays in the total.
-    uint256 public exitedWeight;
+    /// @dev The weight of the wallets whose reward was paid (cleared from the wallet, kept in the total).
+    uint256 public paidWeight;
+    /// @dev USDC paid to a staker while the pool was below its target (must stay zero).
+    uint256 public paidWhileUnfunded;
+    uint256 public claims;
     /// @dev Every reward `unstake` paid, and every reward funded.
     uint256 public paid;
     uint256 public funded;
@@ -121,7 +126,9 @@ contract WeightedStakingPoolV3Handler is Test {
     }
 
     function addRewards(uint256 amount) external {
-        amount = bound(amount, 1, 1_000_000e6);
+        uint256 missing = pool.rewardTarget() - pool.totalRewards();
+        if (missing == 0) return;
+        amount = bound(amount, 1, missing);
         vm.startPrank(owner);
         usdc.approve(address(pool), amount);
         pool.addRewards(amount);
@@ -133,15 +140,25 @@ contract WeightedStakingPoolV3Handler is Test {
         vm.warp(block.timestamp + bound(by, 1, 10 days));
     }
 
+    /// @dev Records what one exit or claim paid in USDC and whether the pool was funded then.
+    function _paid(address user, uint256 usdcBefore, uint256 weightBefore, bool funded) internal {
+        uint256 got = usdc.balanceOf(user) - usdcBefore;
+        paid += got;
+        if (!funded && got > 0) paidWhileUnfunded += got;
+        if (funded && pool.getUserWeight(user) == 0) paidWeight += weightBefore;
+    }
+
     function unstake(uint256 seed) external {
-        if (_open() || pool.totalRewards() == 0) return;
+        if (_open()) return;
         address user = _user(seed);
         if (pool.stakes(user) == 0) return;
         uint256 weight = pool.getUserWeight(user);
+        uint256 usdcBefore = usdc.balanceOf(user);
+        bool funded = pool.rewardsFunded();
         vm.prank(user);
-        paid += pool.unstake();
+        pool.unstake();
         exited[user] = true;
-        exitedWeight += weight;
+        _paid(user, usdcBefore, weight, funded);
         unstakes++;
     }
 
@@ -149,11 +166,23 @@ contract WeightedStakingPoolV3Handler is Test {
         if (_open()) return;
         address user = _user(seed);
         if (pool.stakes(user) == 0) return;
-        uint256 weight = pool.getUserWeight(user);
+        uint256 usdcBefore = usdc.balanceOf(user);
         vm.prank(user);
         pool.emergencyUnstake();
         exited[user] = true;
-        exitedWeight += weight;
+        if (usdc.balanceOf(user) != usdcBefore) paidWhileUnfunded += 1; // emergency never pays USDC
+    }
+
+    function claimReward(uint256 seed) external {
+        if (_open() || !pool.rewardsFunded()) return;
+        address user = _user(seed);
+        uint256 weight = pool.getUserWeight(user);
+        if (weight == 0) return;
+        uint256 usdcBefore = usdc.balanceOf(user);
+        vm.prank(user);
+        pool.claimReward();
+        _paid(user, usdcBefore, weight, true);
+        claims++;
     }
 }
 
@@ -205,14 +234,34 @@ contract WeightedStakingPoolV3InvariantsTest is StakingV3Harness {
         assertEq(usdcToken.balanceOf(address(pool)), handler.funded() - handler.paid());
     }
 
-    /// @dev P4: the wallets' weights (plus what the leavers held at the end) are exactly the
+    /// @dev P4: the wallets' weights (plus the weight of the wallets already paid) are exactly the
     ///      effective total, so the shares sum to at most the pool.
     function invariant_TheWeightsSumToTheEffectiveTotal() public view {
-        uint256 sum = handler.exitedWeight();
+        uint256 sum = handler.paidWeight();
         for (uint256 i = 0; i < 3; ++i) {
             sum += pool.getUserWeight(handler.users(i));
         }
         assertEq(pool.getTotalEffectiveWeight(), sum);
+    }
+
+    /// @dev P6: no USDC leaves to a staker while the pool is below its target.
+    function invariant_NoUsdcBeforeTheTarget() public view {
+        assertEq(handler.paidWhileUnfunded(), 0);
+        if (!pool.rewardsFunded()) assertEq(pool.totalRewardsClaimed(), 0);
+    }
+
+    /// @dev P7: once funded, what the wallets can still claim plus what was paid is the whole pool,
+    ///      less at most one smallest unit per wallet of rounding.
+    function invariant_ClaimableAndPaidMakeTheWholePool() public view {
+        if (!pool.rewardsFunded()) return;
+        uint256 total = pool.getTotalEffectiveWeight();
+        if (total == 0) return;
+        uint256 owed = handler.paid();
+        for (uint256 i = 0; i < 3; ++i) {
+            owed += pool.totalRewards() * pool.getUserWeight(handler.users(i)) / total;
+        }
+        assertLe(owed, pool.totalRewards());
+        assertGe(owed + 3, pool.totalRewards());
     }
 
     /// @dev P5: the pool holds exactly the principals (the penalty leaves at once).
