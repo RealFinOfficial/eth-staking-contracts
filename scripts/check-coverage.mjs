@@ -49,6 +49,9 @@ import {pathToFileURL} from "node:url";
 // `stable`. Bump the pin and this string together, never one alone.
 export const PINNED_BASIS = "forge-1.7-ir-minimum";
 
+// ── Pinned floors, re-measured 2026-12-10, third time (`payoutStarted`, security re-check) ──
+//    WeightedStakingPoolV3 lines 367 -> 370 (350 hit), branches 102 (35) unchanged: the flag written
+//    by every payout and its view; all 3 new lines are hit.
 // ── Pinned floors, re-measured 2026-12-10, second time (`setRewardTarget`, code review) ──
 //    WeightedStakingPoolV3 lines 360 -> 367 (347 hit), branches 99 -> 102 (35 hit): the new owner
 //    function and its three refusals (frozen after a payment, zero, below the funded total); all 7
@@ -376,7 +379,7 @@ export const PER_FILE_FLOORS = {
     branches: {found: 15, minHit: 15},
   },
   "contracts/staking-v3/WeightedStakingPoolV3.sol": {
-    lines: {found: 367, minHit: 347},
+    lines: {found: 370, minHit: 350},
     branches: {found: 102, minHit: 35},
   },
   "contracts/staking-v3/V3BonusVault.sol": {

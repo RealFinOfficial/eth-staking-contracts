@@ -1863,9 +1863,13 @@ time, and a penalty for leaving early. NO multiplier and no signed weight came b
   only, forfeits nothing and keeps the claim. `recoverExcessRewards()` (owner, after the end) moves
   only what is above `totalRewards - totalRewardsClaimed` (the whole balance only when no wallet has
   any weight). `recoverERC20` refuses the reward token. `setRewardTarget(newTarget)` (owner, code
-  review of 2026-12-10) moves the target before or after the end ONLY while nothing has been paid
+  review of 2026-12-10) moves the target before or after the end ONLY until the payout starts
   (`RewardTargetFrozen`): once a share is paid it was computed on the funded total, and a moved
-  target could not change it for the others. Never zero (`ZeroRewardTarget`), never below
+  target could not change it for the others. The lock is a stored flag, `payoutStarted` (appended
+  after `rewardTarget`, view `payoutStarted()`), set by EVERY payout, also one that rounds down to
+  zero (security re-check of 2026-12-10): a lock on `totalRewardsClaimed != 0` let a wallet whose
+  tiny share rounded to 0 lose its weight, after which a raised target paid the others from the full
+  pool and its share of it stayed locked for good. Never zero (`ZeroRewardTarget`), never below
   `totalRewards` (`RewardTargetBelowFunded`); `RewardTargetSet(previous, new)`. It repairs a wrong
   target at deployment or a pool the company leaves smaller; without it a pool that cannot reach its
   target would lock its USDC until an upgrade. No deadline and no sweep of unclaimed shares

@@ -306,7 +306,7 @@ const OWNER_TIER = {
     kinds: [V3_POOL_KIND],
     note:
       "moves the v3 pool's reward target (base units of the reward token), before or after the end, " +
-      "only while no reward has been paid; never zero, never below totalRewards. A target equal to " +
+      "only until the payout starts (payoutStarted()); never zero, never below totalRewards. A target equal to " +
       "totalRewards opens the payout",
   },
   recoverExcessRewards: {

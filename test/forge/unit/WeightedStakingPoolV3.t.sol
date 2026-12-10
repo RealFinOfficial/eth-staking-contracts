@@ -1438,6 +1438,7 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         assertEq(uint256(word18) >> 160, 0, "rewardsWaived byte untouched");
         assertEq(address(uint160(uint256(vm.load(address(p), _slot(19))))), PENALTY_RECEIVER, "penaltyReceiver");
         assertEq(uint256(vm.load(address(p), _slot(20))), TARGET, "rewardTarget (appended after penaltyReceiver)");
+        assertEq(uint256(vm.load(address(p), _slot(21))), 1, "payoutStarted (appended after rewardTarget)");
     }
 
     /// @dev The bonus sits in the member `StakeInfo.weight` (+1 in the record), its old name kept.
@@ -1944,6 +1945,27 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         vm.prank(bob);
         assertEq(p.unstake(), 30e6, "three quarters of 40, principal and reward together");
         assertEq(usdcToken.balanceOf(address(p)), 0);
+    }
+
+    /// @dev Security re-check of 2026-12-10 (the reviewer's sequence): a payout whose reward rounds
+    ///      to zero still starts the payout (`payoutStarted()`), so the target is frozen from then
+    ///      on and the small wallet's share can never be taken from it by a raised target.
+    function test_SetRewardTarget_AZeroPaymentFreezesTheTarget() public {
+        vm.warp(start);
+        _stakeFor(alice, AMOUNT);
+        _stakeFor(bob, 1e9); // tiny next to alice
+        _fund(p, 1); // one base unit
+        vm.warp(end);
+        p.setRewardTarget(1);
+        assertTrue(p.rewardsFunded());
+        assertFalse(p.payoutStarted());
+        vm.prank(bob);
+        assertEq(p.unstake(), 0, "bob's share of 1 unit rounds to 0");
+        assertEq(p.totalRewardsClaimed(), 0, "nothing counted as paid");
+        assertTrue(p.payoutStarted(), "but the payout has started");
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardTargetFrozen.selector, 0));
+        p.setRewardTarget(TARGET);
+        assertEq(p.rewardTarget(), 1);
     }
 
     /// @dev The owner's three cases on the worked example (75,000 USDC target, 90 days): with 1 USDC

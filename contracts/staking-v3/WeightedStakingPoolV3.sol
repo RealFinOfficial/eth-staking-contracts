@@ -176,6 +176,9 @@ contract WeightedStakingPoolV3 is
         /// The full reward pool: no reward is paid before `totalRewards` reaches it (APPENDED
         /// 2026-12-10, the owner's rule).
         uint256 rewardTarget;
+        /// True from the first reward payout on, a zero one included (APPENDED 2026-12-10, the
+        /// security re-check): it freezes the reward target.
+        bool payoutStarted;
     }
 
     /// @dev keccak256(abi.encode(uint256(keccak256("real.staking.storage.WeightedStakingPoolV3")) - 1)) & ~0xff
@@ -273,7 +276,8 @@ contract WeightedStakingPoolV3 is
     error ZeroRewardTarget();
     /// @dev {setRewardTarget} below what the pool already holds.
     error RewardTargetBelowFunded(uint256 newTarget, uint256 totalRewards);
-    /// @dev {setRewardTarget} after `totalRewardsClaimed` was already paid: the shares are fixed.
+    /// @dev {setRewardTarget} after the payout started (`totalRewardsClaimed` paid so far, which may
+    ///      be zero when the first rewards rounded down to zero): the shares are fixed.
     error RewardTargetFrozen(uint256 totalRewardsClaimed);
 
     // ──────────────────────── Constructor / initializer ────────
@@ -616,16 +620,17 @@ contract WeightedStakingPoolV3 is
     }
 
     /**
-     * @notice Moves the reward target, before or after `endEpoch`, as long as NO reward has been
-     *         paid ({RewardTargetFrozen} otherwise: the paid shares were computed on the funded
-     *         total and must stay those of every wallet). Never zero ({ZeroRewardTarget}) and never
+     * @notice Moves the reward target, before or after `endEpoch`, as long as the payout has not
+     *         started ({payoutStarted}; {RewardTargetFrozen} otherwise, also when the first rewards
+     *         rounded down to zero: the shares were computed on the funded total and the wallets
+     *         paid have had their weight cleared). Never zero ({ZeroRewardTarget}) and never
      *         below what the pool already holds ({RewardTargetBelowFunded}). A target equal to
      *         `totalRewards` makes the pool funded; a higher one closes the payout again. The repair
      *         of a wrong target, or of a pool the company decides to leave smaller.
      */
     function setRewardTarget(uint256 newTarget) external onlyOwner {
         PoolStorage storage $ = _poolStorage();
-        if ($.totalRewardsClaimed != 0) revert RewardTargetFrozen($.totalRewardsClaimed);
+        if ($.payoutStarted) revert RewardTargetFrozen($.totalRewardsClaimed);
         if (newTarget == 0) revert ZeroRewardTarget();
         if (newTarget < $.totalRewards) revert RewardTargetBelowFunded(newTarget, $.totalRewards);
         emit RewardTargetSet($.rewardTarget, newTarget);
@@ -702,6 +707,11 @@ contract WeightedStakingPoolV3 is
     /// @notice The full reward pool: no reward is paid before `totalRewards` reaches it.
     function rewardTarget() external view returns (uint256) {
         return _poolStorage().rewardTarget;
+    }
+
+    /// @notice True from the first reward payout on (a zero one included): the target is frozen.
+    function payoutStarted() external view returns (bool) {
+        return _poolStorage().payoutStarted;
     }
 
     /// @notice True once the reward pool holds its full target (`totalRewards >= rewardTarget`).
@@ -850,6 +860,7 @@ contract WeightedStakingPoolV3 is
     function _payReward(address user, uint256 userWeight, uint256 totalEffective) private returns (uint256 reward) {
         PoolStorage storage $ = _poolStorage();
         if (totalEffective > 0) reward = Math.mulDiv($.totalRewards, userWeight, totalEffective);
+        $.payoutStarted = true;
         $.stakes[user].accumulatedWeight = 0;
         $.totalRewardsClaimed += reward;
         $.claimedRewards[user] += reward;

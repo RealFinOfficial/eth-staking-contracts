@@ -296,8 +296,9 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   the reward only once `rewardsFunded()`; otherwise the wallet keeps its final weight as its claim
   and takes the USDC later with `claimReward()` (`RewardsNotFunded` before the target). A wallet is
   paid once (its weight is cleared, the denominator never shrinks). `emergencyUnstake()` keeps the
-  claim too. `setRewardTarget(newTarget)` (owner) repairs a wrong or unreachable target while NO
-  reward has been paid (`RewardTargetFrozen`), never zero or below `totalRewards`; a target equal to
+  claim too. `setRewardTarget(newTarget)` (owner) repairs a wrong or unreachable target until the
+  payout starts (`payoutStarted()`: the first payout on a funded pool, a zero one included;
+  `RewardTargetFrozen` after it), never zero or below `totalRewards`; a target equal to
   `totalRewards` opens the payout. The reward pool goes in through a timelock batch (`scripts/v3-add-rewards-batch.js`:
   approve + `addRewards`, at most what is missing to the target; `lp-timelock.js` accepts an
   `approve` only directly before `addRewards` on the staking contract recorded for the chain, and a

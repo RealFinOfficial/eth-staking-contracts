@@ -919,8 +919,10 @@ below). Forfeited amounts stay in the vault as surplus
     totalRewardsClaimed`, funded or not (the whole balance only when no wallet has any weight);
     the rounding units stay counted as owed. `recoverERC20` never moves the reward token.
   - `setRewardTarget(newTarget)` (owner, code review of 2026-12-10) repairs a wrong target or a pool
-    the company decides to leave smaller: before or after the end, ONLY while no reward has been
-    paid (`RewardTargetFrozen(totalRewardsClaimed)`), never zero (`ZeroRewardTarget()`), never
+    the company decides to leave smaller: before or after the end, ONLY until the payout starts,
+    i.e. until the first `unstake` or `claimReward` that pays a reward on a funded pool, a reward
+    that rounds down to zero included (`payoutStarted()`; `RewardTargetFrozen(totalRewardsClaimed)`
+    after it, the argument may be 0), never zero (`ZeroRewardTarget()`), never
     below what the pool holds (`RewardTargetBelowFunded(newTarget, totalRewards)`); event
     `RewardTargetSet(previousTarget, newTarget)`. A target equal to `totalRewards` opens the payout
     with the shares of that total; a higher one closes it again. Through the timelock

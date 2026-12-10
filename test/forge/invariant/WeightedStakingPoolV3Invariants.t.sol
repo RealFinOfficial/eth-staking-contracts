@@ -140,7 +140,7 @@ contract WeightedStakingPoolV3Handler is Test {
     /// @dev The owner moves the target (code review of 2026-12-10): only while nothing was paid,
     ///      never below the funded total, never zero.
     function setRewardTarget(uint256 target) external {
-        if (pool.totalRewardsClaimed() != 0) return;
+        if (pool.payoutStarted()) return;
         uint256 funded = pool.totalRewards();
         target = bound(target, funded == 0 ? 1 : funded, 150_000e6);
         vm.prank(owner);
