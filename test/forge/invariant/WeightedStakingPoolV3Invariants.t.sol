@@ -34,6 +34,7 @@ contract WeightedStakingPoolV3Handler is Test {
     /// @dev USDC paid to a staker while the pool was below its target (must stay zero).
     uint256 public paidWhileUnfunded;
     uint256 public claims;
+    uint256 public targetMoves;
     /// @dev Every reward `unstake` paid, and every reward funded.
     uint256 public paid;
     uint256 public funded;
@@ -134,6 +135,17 @@ contract WeightedStakingPoolV3Handler is Test {
         pool.addRewards(amount);
         vm.stopPrank();
         funded += amount;
+    }
+
+    /// @dev The owner moves the target (code review of 2026-12-10): only while nothing was paid,
+    ///      never below the funded total, never zero.
+    function setRewardTarget(uint256 target) external {
+        if (pool.totalRewardsClaimed() != 0) return;
+        uint256 funded = pool.totalRewards();
+        target = bound(target, funded == 0 ? 1 : funded, 150_000e6);
+        vm.prank(owner);
+        pool.setRewardTarget(target);
+        targetMoves++;
     }
 
     function warp(uint256 by) external {

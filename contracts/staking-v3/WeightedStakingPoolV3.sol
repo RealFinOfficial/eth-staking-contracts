@@ -191,6 +191,8 @@ contract WeightedStakingPoolV3 is
 
     /// @notice One-time setup on a fresh proxy.
     event PoolInitialized(address indexed stakingToken, uint256 activationEpoch, uint256 endEpoch, address signer);
+    /// @notice The owner moved the reward target ({setRewardTarget}).
+    event RewardTargetSet(uint256 previousTarget, uint256 newTarget);
     /// @notice One-time setup of the reward and the penalty, beside {PoolInitialized}.
     event RewardTermsInitialized(
         address indexed rewardToken,
@@ -267,6 +269,12 @@ contract WeightedStakingPoolV3 is
     error RewardTargetExceeded(uint256 newTotal, uint256 rewardTarget);
     /// @dev {claimReward} while the reward pool holds `totalRewards`, less than its `rewardTarget`.
     error RewardsNotFunded(uint256 totalRewards, uint256 rewardTarget);
+    /// @dev {setRewardTarget} of zero.
+    error ZeroRewardTarget();
+    /// @dev {setRewardTarget} below what the pool already holds.
+    error RewardTargetBelowFunded(uint256 newTarget, uint256 totalRewards);
+    /// @dev {setRewardTarget} after `totalRewardsClaimed` was already paid: the shares are fixed.
+    error RewardTargetFrozen(uint256 totalRewardsClaimed);
 
     // ──────────────────────── Constructor / initializer ────────
 
@@ -605,6 +613,23 @@ contract WeightedStakingPoolV3 is
         $.rewardToken.safeTransferFrom(msg.sender, address(this), amount);
         $.totalRewards += amount;
         emit RewardsAdded(amount, $.totalRewards);
+    }
+
+    /**
+     * @notice Moves the reward target, before or after `endEpoch`, as long as NO reward has been
+     *         paid ({RewardTargetFrozen} otherwise: the paid shares were computed on the funded
+     *         total and must stay those of every wallet). Never zero ({ZeroRewardTarget}) and never
+     *         below what the pool already holds ({RewardTargetBelowFunded}). A target equal to
+     *         `totalRewards` makes the pool funded; a higher one closes the payout again. The repair
+     *         of a wrong target, or of a pool the company decides to leave smaller.
+     */
+    function setRewardTarget(uint256 newTarget) external onlyOwner {
+        PoolStorage storage $ = _poolStorage();
+        if ($.totalRewardsClaimed != 0) revert RewardTargetFrozen($.totalRewardsClaimed);
+        if (newTarget == 0) revert ZeroRewardTarget();
+        if (newTarget < $.totalRewards) revert RewardTargetBelowFunded(newTarget, $.totalRewards);
+        emit RewardTargetSet($.rewardTarget, newTarget);
+        $.rewardTarget = newTarget;
     }
 
     /// @notice After the end: the reward token above what is still owed (`totalRewards -

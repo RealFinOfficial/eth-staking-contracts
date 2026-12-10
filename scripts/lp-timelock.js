@@ -301,6 +301,14 @@ const OWNER_TIER = {
       "the timelock into the reward pool. The timelock must hold the USDC and approve the pool in the " +
       "same batch, first (scripts/v3-add-rewards-batch.js writes both calls)",
   },
+  setRewardTarget: {
+    signature: "function setRewardTarget(uint256 newTarget)",
+    kinds: [V3_POOL_KIND],
+    note:
+      "moves the v3 pool's reward target (base units of the reward token), before or after the end, " +
+      "only while no reward has been paid; never zero, never below totalRewards. A target equal to " +
+      "totalRewards opens the payout",
+  },
   recoverExcessRewards: {
     signature: "function recoverExcessRewards()",
     kinds: [V3_POOL_KIND],
@@ -315,6 +323,14 @@ const OWNER_TIER = {
       "the timelock's allowance of the v3 pool's reward token, ONLY inside a batch and ONLY directly " +
       "before addRewards of the same amount on the spender (the v3 pool); from a batch file the target " +
       "must be the reward token and the spender the staking contract recorded for the chain",
+  },
+  transfer: {
+    signature: "function transfer(address to, uint256 amount)",
+    kinds: [REWARD_TOKEN_KIND],
+    note:
+      "moves reward token (USDC) the timelock holds (recoverExcessRewards, recoverERC20, a funder's " +
+      "excess) out, ONLY the reward token recorded for the chain's staking contract and ONLY to the " +
+      "chain's recorded operator Safe (the LPStakingVault entry's operator)",
   },
   setPool: {
     signature: "function setPool(address pool_)",
@@ -1048,6 +1064,7 @@ async function main() {
     );
     await refusePermanentRevocations(timelock, batch.calls);
     await refuseStakingPoolUpgrades(pools, chainId, hre.ethers.provider, batch.calls);
+    refuseUnsafeTransfers(pools, chainId, batch.calls);
 
     console.log(
       `\nBatch of ${batch.calls.length} call(s)` + (batch.tag ? ` [tag ${batch.tag}]` : "")
@@ -1128,6 +1145,7 @@ async function main() {
   printOperation(op);
   await refusePermanentRevocations(timelock, [op]);
   await refuseStakingPoolUpgrades(pools, chainId, hre.ethers.provider, [op]);
+  refuseUnsafeTransfers(pools, chainId, [op]);
 
   const signer = await pools.getSigner();
   const context = { pools, timelock, timelockAddress, chainId, minDelay, signer };
@@ -1770,6 +1788,7 @@ function resolveBatchEntry(pools, chainId, entry, index) {
     );
   }
   if (fn === "approve") return resolveApproveEntry(pools, chainId, entry, index);
+  if (fn === "transfer") return resolveTransferEntry(pools, chainId, entry, index);
   if (/^0x[0-9a-fA-F]{40}$/.test(target)) {
     return { target: ethers.getAddress(target), fn, args: entry.args };
   }
@@ -1814,6 +1833,57 @@ function resolveApproveEntry(pools, chainId, entry, index) {
     );
   }
   return { target: token, fn: "approve", args: entry.args, kind: REWARD_TOKEN_KIND };
+}
+
+/**
+ * `transfer` (code review of 2026-12-10): the reward token recorded for the chain's staking
+ * contract only, to the chain's recorded operator Safe only (`LPStakingVault.operator` in
+ * deployments.json). Throws a plain refusal for anything else. Returns the token and the Safe.
+ */
+function transferRule(pools, chainId) {
+  const chain = pools.readRegistry()[String(chainId)] || {};
+  const poolEntry = chain[V3_POOL_KIND];
+  if (!poolEntry || !poolEntry.rewardToken) {
+    throw new Error(
+      `transfer needs the ${V3_POOL_KIND} entry of chain ${chainId} with its rewardToken in deployments.json`
+    );
+  }
+  const vaultEntry = chain.LPStakingVault;
+  if (!vaultEntry || !vaultEntry.operator) {
+    throw new Error(`transfer needs the operator Safe of chain ${chainId} (the LPStakingVault entry's operator)`);
+  }
+  return { token: ethers.getAddress(poolEntry.rewardToken), safe: ethers.getAddress(vaultEntry.operator) };
+}
+
+function checkTransfer(rule, target, args, label) {
+  if (ethers.getAddress(target) !== rule.token) {
+    throw new Error(`${label}: transfer may move only the reward token ${rule.token} of the staking contract`);
+  }
+  const list = typeof args === "string" ? splitArgs(args) : args || [];
+  if (!list[0] || ethers.getAddress(String(list[0])) !== rule.safe) {
+    throw new Error(`${label}: transfer may pay only to the operator Safe ${rule.safe} — got ${list[0]}`);
+  }
+}
+
+function resolveTransferEntry(pools, chainId, entry, index) {
+  const rule = transferRule(pools, chainId);
+  const target = entry.target === REWARD_TOKEN_KIND ? rule.token : entry.target;
+  if (typeof target !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(target)) {
+    throw new Error(`Batch call ${index}: transfer may move only the reward token ${rule.token} of the staking contract`);
+  }
+  checkTransfer(rule, target, entry.args, `Batch call ${index}`);
+  return { target: rule.token, fn: "transfer", args: entry.args, kind: REWARD_TOKEN_KIND };
+}
+
+/**
+ * The same rule for every `transfer` about to be scheduled or executed (single operations and
+ * batches alike, at schedule AND at execute).
+ */
+function refuseUnsafeTransfers(pools, chainId, calls) {
+  const transfers = calls.filter((call) => call.fn === "transfer");
+  if (transfers.length === 0) return;
+  const rule = transferRule(pools, chainId);
+  transfers.forEach((call, index) => checkTransfer(rule, call.target, call.args, `transfer ${index}`));
 }
 
 /**
@@ -1989,6 +2059,7 @@ module.exports = {
   checkApprovals,
   resolveApproveEntry,
   refuseStakingPoolUpgrades,
+  refuseUnsafeTransfers,
   encodeScheduleBatch,
   encodeExecuteBatch,
   describeCall,

@@ -1899,6 +1899,53 @@ contract WeightedStakingPoolV3Test is StakingV3Harness {
         p.addRewards(1);
     }
 
+    // ── setRewardTarget (code review of 2026-12-10) ──
+
+    function test_SetRewardTarget_Refusals() public {
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
+        p.setRewardTarget(50e6);
+        vm.expectRevert(WeightedStakingPoolV3.ZeroRewardTarget.selector);
+        p.setRewardTarget(0);
+        _fund(p, 60e6);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardTargetBelowFunded.selector, 59e6, 60e6));
+        p.setRewardTarget(59e6);
+        vm.expectEmit(address(p));
+        emit WeightedStakingPoolV3.RewardTargetSet(TARGET, 80e6);
+        p.setRewardTarget(80e6);
+        assertEq(p.rewardTarget(), 80e6);
+    }
+
+    /// @dev Lowering the target to the funded total after the end opens the payout with the shares
+    ///      of the funded total; raising it again before any payment closes it; after the first
+    ///      payment the target is frozen.
+    function test_SetRewardTarget_LowerOpensRaiseClosesFrozenAfterAPayment() public {
+        vm.warp(start);
+        _stakeFor(alice, AMOUNT);
+        _stakeFor(bob, 3 * AMOUNT);
+        _fund(p, 40e6);
+        vm.warp(end + 1 days);
+        assertFalse(p.rewardsFunded());
+        p.setRewardTarget(40e6);
+        assertTrue(p.rewardsFunded(), "a target equal to the funded total funds the pool");
+        p.setRewardTarget(90e6);
+        assertFalse(p.rewardsFunded(), "raised again before any payment: closed");
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardsNotFunded.selector, 40e6, 90e6));
+        p.claimReward();
+        vm.prank(alice);
+        assertEq(p.unstake(), 0, "the principal only while closed");
+
+        p.setRewardTarget(40e6);
+        vm.prank(alice);
+        assertEq(p.claimReward(), 10e6, "a quarter of 40");
+        vm.expectRevert(abi.encodeWithSelector(WeightedStakingPoolV3.RewardTargetFrozen.selector, 10e6));
+        p.setRewardTarget(90e6);
+        vm.prank(bob);
+        assertEq(p.unstake(), 30e6, "three quarters of 40, principal and reward together");
+        assertEq(usdcToken.balanceOf(address(p)), 0);
+    }
+
     /// @dev The owner's three cases on the worked example (75,000 USDC target, 90 days): with 1 USDC
     ///      and with 74,999 USDC in the pool `unstake` returns the principal and pays no USDC, and
     ///      `claimReward` reverts. Once the pool reaches 75,000 a wallet that already took its

@@ -864,4 +864,51 @@ describe("lp-timelock.js — batches", function () {
       await lpTimelock.refuseStakingPoolUpgrades(poolsFor(undefined), 31337, ethers.provider, [UPGRADE(address)]);
     });
   });
+
+  // Code review of 2026-12-10: USDC that sits in the timelock goes out only as the recorded reward
+  // token of the staking contract, and only to the recorded operator Safe of the chain.
+  describe("the reward token transfer and setRewardTarget", function () {
+    const POOL = "0x00000000000000000000000000000000000000A1";
+    const TOKEN = "0x00000000000000000000000000000000000000B2";
+    const SAFE = "0x00000000000000000000000000000000000000D4";
+    const OTHER = "0x00000000000000000000000000000000000000C3";
+    const pools = {
+      readRegistry: () => ({
+        31337: {
+          WeightedStakingPoolV3: { address: POOL, rewardToken: TOKEN },
+          LPStakingVault: { address: OTHER, operator: SAFE },
+        },
+      }),
+      registryAddress: () => undefined,
+    };
+    const transfer = (target, to) => ({ target, fn: "transfer", args: [to, "5"] });
+
+    it("knows setRewardTarget on the staking contract and transfer on the reward token", function () {
+      expect(lpTimelock.OWNER_TIER.setRewardTarget.kinds).to.deep.equal(["WeightedStakingPoolV3"]);
+      expect(lpTimelock.OWNER_TIER.transfer.kinds).to.deep.equal(["RewardToken"]);
+      expect(lpTimelock.buildOperation({ target: POOL, fn: "setRewardTarget", args: ["75000000000"] }).data).to.equal(
+        lpTimelock.OWNER_TIER_INTERFACE.encodeFunctionData("setRewardTarget", [75_000_000_000n])
+      );
+    });
+
+    it("allows only the reward token to the operator Safe", function () {
+      lpTimelock.refuseUnsafeTransfers(pools, 31337, [transfer(TOKEN, SAFE)]);
+      const resolved = lpTimelock.resolveBatchEntry(pools, 31337, { target: "RewardToken", fn: "transfer", args: [SAFE, "5"] }, 0);
+      expect(resolved.target).to.equal(ethers.getAddress(TOKEN));
+      expect(() => lpTimelock.refuseUnsafeTransfers(pools, 31337, [transfer(OTHER, SAFE)])).to.throw(
+        /only the reward token/
+      );
+      expect(() => lpTimelock.refuseUnsafeTransfers(pools, 31337, [transfer(TOKEN, OTHER)])).to.throw(
+        /only to the operator Safe/
+      );
+      expect(() =>
+        lpTimelock.resolveBatchEntry(pools, 31337, { target: TOKEN, fn: "transfer", args: [OTHER, "5"] }, 0)
+      ).to.throw(/only to the operator Safe/);
+      expect(() =>
+        lpTimelock.refuseUnsafeTransfers({ readRegistry: () => ({}) }, 31337, [transfer(TOKEN, SAFE)])
+      ).to.throw(/needs the WeightedStakingPoolV3 entry/);
+      // Other calls are not this check's business.
+      lpTimelock.refuseUnsafeTransfers(pools, 31337, [{ target: POOL, fn: "setRewardTarget", args: ["1"] }]);
+    });
+  });
 });
