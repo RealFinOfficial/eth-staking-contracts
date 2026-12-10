@@ -49,6 +49,26 @@ import {pathToFileURL} from "node:url";
 // `stable`. Bump the pin and this string together, never one alone.
 export const PINNED_BASIS = "forge-1.7-ir-minimum";
 
+// ── Pinned floors, re-measured 2026-12-10 (Road to Mainnet Staking: the reward pool by weight,
+//    the penalty, the burn day, the reward target, the LP-safe early exit, the top-up) ──
+//    WeightedStakingPoolV3 lines 132 -> 360 (340 hit), branches 45 -> 99 (32 hit): the reward,
+//    weight and penalty machinery is back (without the signed multiplier), plus `creditBonus`,
+//    `recordBurnTime` / `_backdate` (transient storage), the reward target with `claimReward` and
+//    the target check in `addRewards`. Every new function and arm is exercised by
+//    test/forge/unit/WeightedStakingPoolV3.t.sol and the new invariant suite; the 20 unhit lines are
+//    `--ir-minimum` artefacts of the same classes as before: the namespace accessor body,
+//    `_disableInitializers`, `__Ownable2Step_init`, the first `require` of `initialize`, the
+//    `_updateGlobal()` and `_emitGlobal()` call sites of the seven entry points, the `tstore` /
+//    `tload` assembly lines and `return block.timestamp` in `_effectiveTime` (each body provably runs:
+//    the weight tests would fail otherwise). The line RATIO falls (97.7 % -> 94.4 %) only through
+//    these call-site artefacts, not through untested code; the 67 unhit branch items are the
+//    `require(cond, "reason")` checks, each asserted by a `vm.expectRevert`.
+//    V3BonusVault lines 260 -> 257 (254 hit), branches 46 -> 45 (45): `onEarlyExit` lost its loop
+//    over the LP reservations and gained a `creditBonus` call in `reserve`; the three unhit lines are
+//    the same artefacts. StakingMigratorDeliveries lines 117 -> 128 (125 hit), branches 40 -> 42 (41):
+//    the `recordBurnTime` call and the later route-2 delivery with USDC (`_stakeLaterLp`), every new
+//    line hit; the unhit branch item is the `if (first)` false arm at line 120, whose body (the
+//    later delivery) runs in every `test_TopUp_*` test.
 // ── Pinned floors, re-measured 2026-11-23 (the operator that is itself the holder) ──
 //    TransitionReceiver lines 112 (108 hit) unchanged, branches 31 -> 32 (28): the new operator check
 //    inside the closed-switch arm of `release` is hit; the outer `else` arm of that `if` (line 257) is
@@ -352,12 +372,12 @@ export const PER_FILE_FLOORS = {
     branches: {found: 15, minHit: 15},
   },
   "contracts/staking-v3/WeightedStakingPoolV3.sol": {
-    lines: {found: 132, minHit: 129},
-    branches: {found: 45, minHit: 9},
+    lines: {found: 360, minHit: 340},
+    branches: {found: 99, minHit: 32},
   },
   "contracts/staking-v3/V3BonusVault.sol": {
-    lines: {found: 260, minHit: 257},
-    branches: {found: 46, minHit: 46},
+    lines: {found: 257, minHit: 254},
+    branches: {found: 45, minHit: 45},
   },
   "contracts/staking-v3/StakingMigrator.sol": {
     lines: {found: 179, minHit: 172},
@@ -368,8 +388,8 @@ export const PER_FILE_FLOORS = {
     branches: {found: 16, minHit: 16},
   },
   "contracts/staking-v3/StakingMigratorDeliveries.sol": {
-    lines: {found: 117, minHit: 111},
-    branches: {found: 40, minHit: 38},
+    lines: {found: 128, minHit: 125},
+    branches: {found: 42, minHit: 41},
   },
   "contracts/staking-v3/TransitionReceiver.sol": {
     lines: {found: 112, minHit: 108},
