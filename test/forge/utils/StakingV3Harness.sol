@@ -19,7 +19,8 @@ import {StakingMigrator} from "../../../contracts/staking-v3/StakingMigrator.sol
  * @notice The staking v3 stack on top of {ApeBondHarness}'s MATH RUNG: the real `LPStakingVault`
  *         over {MockMathPositionManager} (real Uniswap V3 liquidity math) and a pool mock at $0.25
  *         per $ASSET ($ASSET = token0, tick -290188, spacing 1). The three v3 proxies are deployed
- *         and wired the way `scripts/deploy-staking-v3.js` does it: the minimal pool, the bonus
+ *         and wired the way `scripts/deploy-staking-v3.js` does it: the pool (USDC reward,
+ *         {PENALTY_RECEIVER}), the bonus
  *         vault (no cap on reservations since 2026-11-12), the pool's bonus vault, then (the timelock batch)
  *         the two migrator links, the vault's bonus listener and stake operator.
  *
@@ -42,6 +43,9 @@ abstract contract StakingV3Harness is ApeBondHarness {
     ///      2026-11-12, `test/forge/utils/V3BonusVault{Parent,At5b1174c}.sol`): far above
     ///      anything a test reserves. The current `V3BonusVault` has no cap.
     uint256 internal constant OLD_CODE_CAP = type(uint128).max;
+    /// @dev The early-withdrawal penalty receiver every harness pool is initialized with (the
+    ///      address of the earlier campaign's `PENALTY_RECEIVER`).
+    address internal constant PENALTY_RECEIVER = 0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a;
 
     WeightedStakingPoolV3 internal poolV3;
     V3BonusVault internal bonusVault;
@@ -80,7 +84,10 @@ abstract contract StakingV3Harness is ApeBondHarness {
         WeightedStakingPoolV3 impl = new WeightedStakingPoolV3();
         LPProxy proxy = new LPProxy(
             address(impl),
-            abi.encodeCall(WeightedStakingPoolV3.initialize, (address(this), staking, start, end, voucherSigner))
+            abi.encodeCall(
+                WeightedStakingPoolV3.initialize,
+                (address(this), staking, address(usdcToken), start, end, voucherSigner, PENALTY_RECEIVER)
+            )
         );
         return WeightedStakingPoolV3(address(proxy));
     }

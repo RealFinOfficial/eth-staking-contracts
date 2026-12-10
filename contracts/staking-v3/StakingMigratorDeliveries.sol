@@ -168,7 +168,9 @@ contract StakingMigratorDeliveries is StakingMigratorBase {
         d = $.deliveries[holder];
     }
 
-    /// @dev Step 6 (the delivery voucher) and step 7 (the effects, before any token moves).
+    /// @dev Step 6 (the delivery voucher) and step 7 (the effects, before any token moves), then
+    ///      the voucher's checked `burnTime` to the pool ({IWeightedStakingPoolV3BurnTime}) so the
+    ///      stake and the bonus of this delivery are weighted from the burn.
     function _useDelivery(
         address holder,
         uint8 route,
@@ -206,6 +208,9 @@ contract StakingMigratorDeliveries is StakingMigratorBase {
             $.migrated[holder] = true;
         }
         emit DeliveryVoucherUsed(holder, nonce, route, v.burnTime);
+        // The burn day (2026-12-10): the pool dates the weight of what this delivery stakes and
+        // credits for `holder` back to the burn, for this transaction only.
+        IWeightedStakingPoolV3BurnTime($.stakingPool).recordBurnTime(holder, v.burnTime);
     }
 
     function _checkDeliverySignature(address holder, uint8 route, ITransitionMigrator.DeliveryVoucher calldata v)

@@ -918,6 +918,78 @@ contract MigratorDeliveryTest is TransitionHarness {
         assertEq(_deliver(alice, R3, _dvAt(alice, R3, P, 0, P, 0, cutoff - 2)).v3Bonus, P * 500 / 10_000);
     }
 
+    // ──────────────────────── The weight from the burn day (2026-12-10) ─
+
+    /// @dev Route 3 delivered on day 20 for a burn on day 5: the module tells the pool the burn
+    ///      time, and the pool adds the weight of the 15 waiting days for the principal and its 5 %
+    ///      bonus, once, to the wallet and to the total.
+    function test_BurnDay_ADeliveryDatesItsWeightToTheBurn() public {
+        uint256 burn = v3Start + 5 days;
+        vm.warp(v3Start + 20 days);
+        _payAsset(alice, R3, P);
+        ITransitionMigrator.DeliveryVoucher memory v = _dvAt(alice, R3, P, 0, P, 0, burn);
+        vm.expectCall(address(poolV3), abi.encodeCall(WeightedStakingPoolV3.recordBurnTime, (alice, burn)), 1);
+        ITransitionMigrator.DeliveryResult memory r = _deliver(alice, R3, v);
+        uint256 rate = P + r.v3Bonus;
+        assertEq(r.v3Bonus, P * 500 / 10_000);
+        (uint256 amount, uint256 bonus, uint256 w,) = poolV3.stakeInfo(alice);
+        assertEq(amount, P);
+        assertEq(bonus, r.v3Bonus, "the route bonus is in the rate");
+        assertEq(w, rate * 15 days, "15 days of waiting");
+        assertEq(poolV3.totalAccumulatedWeight(), rate * 15 days, "added to the total once");
+        assertEq(poolV3.getTotalEffectiveWeight(), rate * 15 days);
+        vm.warp(v3End);
+        assertEq(poolV3.getUserWeight(alice), rate * (90 days - 5 days));
+    }
+
+    /// @dev Route 1 (compound): the principal and the bought $ASSET are staked by one `stakeFor`
+    ///      and the bonus by `creditBonus`; all three count from the burn.
+    function test_BurnDay_RouteOneCountsTheBoughtAssetAndTheBonusFromTheBurn() public {
+        uint256 burn = v3Start + 1 days;
+        vm.warp(v3Start + 4 days);
+        _payAsset(bob, R1, P);
+        _payUsdc(bob, R1, R);
+        ITransitionMigrator.DeliveryResult memory r = _deliver(bob, R1, _dvAt(bob, R1, P, R, P, R, burn));
+        assertEq(r.staked, P + BOUGHT);
+        assertEq(poolV3.getUserWeight(bob), (r.staked + r.v3Bonus) * 3 days);
+        assertEq(poolV3.getTotalEffectiveWeight(), (r.staked + r.v3Bonus) * 3 days);
+    }
+
+    /// @dev Route 2 first delivery: the $ASSET left over after the position and its v3 bonus count
+    ///      from the burn; the LP part of the bonus never reaches the pool.
+    function test_BurnDay_RouteTwoCountsOnlyTheV3Part() public {
+        uint256 burn = v3Start + 2 days;
+        vm.warp(v3Start + 12 days);
+        _payAsset(carol, R2, P);
+        _payUsdc(carol, R2, R);
+        ITransitionMigrator.DeliveryResult memory r = _deliver(carol, R2, _dvAt(carol, R2, P, R, P, R, burn));
+        assertGt(r.lpBonus, 0);
+        (uint256 amount, uint256 bonus,,) = poolV3.stakeInfo(carol);
+        assertEq(amount, r.staked);
+        assertEq(bonus, r.v3Bonus, "the LP part is not in the rate");
+        assertEq(poolV3.getUserWeight(carol), (r.staked + r.v3Bonus) * 10 days);
+    }
+
+    /// @dev Two parts with two burn times: each part counts from its own burn.
+    function test_BurnDay_EachPartFromItsOwnBurn() public {
+        vm.warp(v3Start + 30 days);
+        _payAsset(alice, R3, P);
+        _deliver(alice, R3, _dvAt(alice, R3, 2 * P, 0, P, 0, v3Start + 10 days));
+        _payAsset(alice, R3, P);
+        _deliver(alice, R3, _dvAt(alice, R3, 2 * P, 0, 2 * P, 0, v3Start + 25 days));
+        uint256 part = P + P * 500 / 10_000;
+        assertEq(poolV3.getUserWeight(alice), part * 20 days + part * 5 days);
+        assertEq(poolV3.totalAccumulatedWeight(), part * 25 days);
+    }
+
+    /// @dev A burn before the window opened counts from the activation only.
+    function test_BurnDay_ABurnBeforeTheActivationCountsFromIt() public {
+        vm.warp(v3Start + 7 days);
+        _payAsset(alice, R3, P);
+        _deliver(alice, R3, _dvAt(alice, R3, P, 0, P, 0, v3Start - 30 days));
+        assertEq(poolV3.getUserWeight(alice), (P + P * 500 / 10_000) * 7 days);
+    }
+
     // ──────────────────────── The stolen service key ───────────
 
     function test_StolenKey_TheDelivererAloneMovesNothing() public {

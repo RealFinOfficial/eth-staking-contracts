@@ -13,7 +13,9 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
  *         route bonuses are exactly their rate of the bonus base (the compound's bought part at
  *         most at its TWAP value), every v3.0 bonus is zero or its full rate on either side of
  *         the 30-day cutoff (direct stake and all three routes), the USDC valuation is monotonic,
- *         and the recommended band always contains the +-6,932-tick band on the spacing grid.
+ *         the recommended band always contains the +-6,932-tick band on the spacing grid, and
+ *         (2026-12-10) the early-withdrawal penalty is the straight line and the forfeited weight
+ *         is the withdrawn share rounded up.
  */
 contract StakingV3FuzzTest is StakingV3Harness {
     V3BonusVault internal book;
@@ -155,6 +157,57 @@ contract StakingV3FuzzTest is StakingV3Harness {
         assertEq(bonusVault.totalReserved(), lpBonus + v3Bonus);
         assertEq(mathVault.stakerOf(tokenId), alice, "the position is always staked");
         assertTrue(migrator.migrated(alice));
+    }
+
+    // ── Road to Mainnet Staking (2026-12-10): the penalty and the forfeiture ──
+
+    /// @dev The penalty of an early withdrawal is between 5 % and 50 % of the amount in the window,
+    ///      exactly the straight line, and the wallet plus the penalty receiver get the whole amount.
+    function testFuzz_Withdraw_PenaltyIsTheStraightLine(uint256 amount, uint256 part, uint256 moment) public {
+        amount = bound(amount, 1, 1_000_000e18);
+        part = bound(part, 1, amount);
+        moment = bound(moment, v3Start, v3End - 1);
+        vm.prank(alice);
+        asset.approve(address(poolV3), amount);
+        bytes memory sig = _signStake(poolV3, alice, FAR_DEADLINE);
+        vm.prank(alice);
+        poolV3.stake(amount, FAR_DEADLINE, sig);
+        vm.warp(moment);
+        uint256 duration = v3End - v3Start;
+        uint256 expected = Math.mulDiv(part, 4500 * (v3End - moment) + 500 * duration, duration * 10_000);
+        uint256 before = asset.balanceOf(alice);
+        uint256 receiverBefore = asset.balanceOf(PENALTY_RECEIVER);
+        vm.prank(alice);
+        poolV3.withdraw(part);
+        uint256 penalty = asset.balanceOf(PENALTY_RECEIVER) - receiverBefore;
+        assertEq(penalty, expected);
+        assertEq(asset.balanceOf(alice) - before + penalty, part, "nothing is lost");
+        assertGe(penalty, part * 500 / 10_000, "at least 5 %");
+        assertLe(penalty, part * 5000 / 10_000, "at most 50 %");
+    }
+
+    /// @dev A partial withdrawal forfeits at most the wallet's weight, at least its share, and the
+    ///      wallet and the total stay equal (the only staker).
+    function testFuzz_Withdraw_TheForfeitureIsTheShareRoundedUp(uint256 amount, uint256 part, uint256 moment) public {
+        amount = bound(amount, 2, 1_000_000e18);
+        part = bound(part, 1, amount - 1);
+        moment = bound(moment, v3Start + 1, v3End - 1);
+        vm.prank(alice);
+        asset.approve(address(poolV3), amount);
+        bytes memory sig = _signStake(poolV3, alice, FAR_DEADLINE);
+        vm.prank(alice);
+        poolV3.stake(amount, FAR_DEADLINE, sig);
+        (, uint256 bonus,,) = poolV3.stakeInfo(alice);
+        vm.warp(moment);
+        uint256 w = poolV3.getUserWeight(alice);
+        vm.prank(alice);
+        poolV3.withdraw(part);
+        uint256 forfeited = poolV3.totalForfeitedWeight();
+        assertEq(forfeited, Math.mulDiv(w, part + bonus, amount + bonus, Math.Rounding.Ceil));
+        assertLe(forfeited, w);
+        assertEq(poolV3.getUserWeight(alice), w - forfeited);
+        assertEq(poolV3.getTotalEffectiveWeight(), w - forfeited);
+        assertEq(poolV3.totalWeightedStaked(), amount - part, "the bonus left the rate");
     }
 
     function testFuzz_UsdcInAsset_IsMonotonic(uint256 a, uint256 b) public view {

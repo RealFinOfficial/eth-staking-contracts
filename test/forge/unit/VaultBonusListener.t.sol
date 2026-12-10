@@ -483,49 +483,48 @@ contract VaultBonusListenerTest is StakingV3Harness {
         assertEq(bonusVault.claimable(alice), owedV3, "the LP part is gone for good");
     }
 
-    /// @dev Rule of 2026-11-12, end to end: alice joins LP through the migrator (an LP part and a v3
-    ///      remainder part), then withdraws the remainder from the v3 pool before its end. Both
-    ///      parts are forfeited in the withdrawal; her later LP unstake neither reverts nor moves
-    ///      a total, and nothing pays at the end.
-    function test_V3EarlyExit_ForfeitsTheJoinedLpPartToo() public {
+    /// @dev Decision of 2026-12-10, end to end: alice joins LP through the migrator (an LP part and
+    ///      a v3 remainder part), then withdraws half of the remainder from the v3 pool before its
+    ///      end. Only the v3 part is forfeited; the LP part stays with the position and pays at the
+    ///      end while the vault still holds it.
+    function test_V3EarlyExit_KeepsTheJoinedLpPart() public {
         uint256 tokenId = _join();
         (, uint256 owedLp,,,) = bonusVault.lpReservation(tokenId);
         (uint256 owedV3,) = bonusVault.reservedOf(alice);
         uint256 staked = poolV3.stakes(alice);
         assertGt(owedV3, 0);
+        assertGt(owedLp, 0);
         assertGt(staked, 0);
         uint256 totalBefore = bonusVault.totalReserved();
 
-        vm.expectEmit(address(bonusVault));
-        emit V3BonusVault.BonusForfeited(alice, owedV3);
-        vm.expectEmit(address(bonusVault));
-        emit V3BonusVault.LpBonusForfeited(tokenId, alice, owedLp);
-        vm.prank(alice);
-        poolV3.withdraw(staked / 2);
-        assertEq(bonusVault.totalReserved(), totalBefore - owedLp - owedV3);
-        assertEq(bonusVault.totalLpReserved(), 0);
-        assertEq(mathVault.stakerOf(tokenId), alice, "the position itself stays staked");
-
         vm.recordLogs();
         vm.prank(alice);
-        mathVault.unstake(tokenId);
+        poolV3.withdraw(staked / 2);
         VmSafe.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i = 0; i < logs.length; ++i) {
-            assertTrue(logs[i].emitter != address(bonusVault), "the forfeited record is not touched again");
-            assertTrue(logs[i].topics[0] != LPStakingVault.BonusListenerFailed.selector, "the hook did not revert");
+            if (logs[i].emitter != address(bonusVault)) continue;
+            assertEq(logs[i].topics[0], V3BonusVault.BonusForfeited.selector, "the v3 part only");
         }
-        assertEq(mathVault.listenerMissedAt(tokenId), 0);
-        assertFalse(bonusVault.reconcileLp(tokenId));
+        assertEq(bonusVault.totalReserved(), totalBefore - owedV3);
+        assertEq(bonusVault.totalLpReserved(), owedLp, "the LP part is kept");
+        assertEq(mathVault.stakerOf(tokenId), alice, "the position itself stays staked");
+
         vm.warp(v3End);
-        assertEq(bonusVault.claimable(alice), 0);
-        assertFalse(bonusVault.lpSettled(tokenId));
-        assertEq(bonusVault.totalLpReserved(), 0, "dropped exactly once");
+        assertEq(bonusVault.claimable(alice), owedLp, "the LP part pays at the end");
+        vm.prank(alice);
+        mathVault.unstake(tokenId);
+        assertTrue(bonusVault.lpSettled(tokenId));
+        asset.approve(address(bonusVault), type(uint256).max);
+        bonusVault.fund(owedLp);
+        vm.prank(alice);
+        assertEq(bonusVault.claim(), owedLp);
     }
 
-    /// @dev The same exit, then a re-range of the still-staked position (fail closed in the vault):
-    ///      it must not revert, and the forfeited record is neither moved nor revived.
-    function test_V3EarlyExit_ThenARebalanceNeitherRevertsNorRevives() public {
+    /// @dev The same exit (full), then a re-range of the still-staked position: the LP part moves
+    ///      with the position, as it would without the exit.
+    function test_V3EarlyExit_ThenARebalanceMovesTheLpPart() public {
         uint256 tokenId = _join();
+        (, uint256 owedLp,,,) = bonusVault.lpReservation(tokenId);
         uint256 staked = poolV3.stakes(alice);
         vm.prank(alice);
         poolV3.withdraw(staked);
@@ -537,23 +536,19 @@ contract VaultBonusListenerTest is StakingV3Harness {
             _noSwapParams(),
             FAR_DEADLINE
         );
-        (address moved,,,,) = bonusVault.lpReservation(newId);
-        assertEq(moved, address(0), "nothing moved to the new id");
-        (,,,, bool forfeited) = bonusVault.lpReservation(tokenId);
-        assertTrue(forfeited);
-        assertEq(bonusVault.totalLpReserved(), 0);
-        assertEq(bonusVault.totalReserved(), 0);
-        vm.warp(v3End);
-        vm.prank(alice);
-        mathVault.unstake(newId);
-        assertEq(bonusVault.claimable(alice), 0);
+        (address moved, uint256 lp,,, bool forfeited) = bonusVault.lpReservation(newId);
+        assertEq(moved, alice, "the LP part moved to the new id");
+        assertFalse(forfeited);
+        assertLe(lp, owedLp, "a rebalance never raises it");
+        assertEq(bonusVault.totalLpReserved(), lp);
+        assertEq(bonusVault.totalReserved(), lp, "the v3 part is gone");
     }
 
     /// @dev The new-stake bonus (2026-11-12) on the real flow: alice joins LP through the
     ///      migrator, then stakes more directly in the v3 pool with the backend's voucher. The
     ///      direct stake reserves `previewStakeBonus` (route 4) on top of the route bonus, and an
-    ///      early withdraw forfeits the whole v3 part with the LP part.
-    function test_DirectStake_ReservesItsBonusAndAnEarlyExitForfeitsItWithTheRest() public {
+    ///      early withdraw forfeits the whole v3 part and keeps the LP part (2026-12-10).
+    function test_DirectStake_ReservesItsBonusAndAnEarlyExitForfeitsItWithTheRouteBonus() public {
         uint256 tokenId = _join();
         (, uint256 owedLp,,,) = bonusVault.lpReservation(tokenId);
         (uint256 routeV3,) = bonusVault.reservedOf(alice);
@@ -570,14 +565,15 @@ contract VaultBonusListenerTest is StakingV3Harness {
         poolV3.stake(amount, FAR_DEADLINE, sig);
         (uint256 v3,) = bonusVault.reservedOf(alice);
         assertEq(v3, routeV3 + preview);
+        (, uint256 inRate,,) = poolV3.stakeInfo(alice);
+        assertEq(inRate, routeV3 + preview, "the pool's rate holds the same bonus");
 
         vm.expectEmit(address(bonusVault));
         emit V3BonusVault.BonusForfeited(alice, routeV3 + preview);
-        vm.expectEmit(address(bonusVault));
-        emit V3BonusVault.LpBonusForfeited(tokenId, alice, owedLp);
         vm.prank(alice);
         poolV3.withdraw(amount);
-        assertEq(bonusVault.totalReserved(), 0);
+        assertEq(bonusVault.totalReserved(), owedLp, "only the LP part is left");
+        assertEq(bonusVault.totalLpReserved(), owedLp);
     }
 
     function test_Unstake_AfterTheUnlockSettlesAndPays() public {

@@ -24,6 +24,13 @@ interface IOperatorOf {
  *         pool and reserves its bonus in the real bonus vault. Read-only against Sepolia: a local
  *         fork at a pinned block, nothing is sent.
  *
+ *  Since 2026-12-10 (Road to Mainnet Staking) the delivery module tells the pool the burn time
+ *  (`recordBurnTime`) and the bonus vault credits the pool (`creditBonus`), so a new migrator
+ *  needs the pool and the bonus vault on the new code: the fork upgrades the live pool and bonus
+ *  vault first, as the same timelock, the way one batch would. Only the new holder's own stake is
+ *  checked on the upgraded pool: the live pool's older stakes are not in its new reward totals
+ *  (Road to Mainnet Staking is deployed on fresh proxies).
+ *
  *  The endpoint rule is the fork tier's (BaseForge): no endpoint and none configured -> skip; an
  *  endpoint configured but missing -> fail.
  */
@@ -94,8 +101,13 @@ contract TransitionUpgradeForkTest is Test {
         _deliverRouteThree(receiver, b);
     }
 
-    /// @dev The one timelock operation of spec 01 §9.10, sent as the timelock on the fork.
+    /// @dev The one timelock operation of spec 01 §9.10, sent as the timelock on the fork, after
+    ///      the upgrade of the live pool and bonus vault to the code of 2026-12-10.
     function _upgrade() internal returns (TransitionReceiver receiver) {
+        vm.startPrank(TIMELOCK);
+        WeightedStakingPoolV3(m.stakingPool()).upgradeToAndCall(address(new WeightedStakingPoolV3()), "");
+        V3BonusVault(m.bonusVault()).upgradeToAndCall(address(new V3BonusVault()), "");
+        vm.stopPrank();
         address newImpl = address(new StakingMigrator(address(m.lpVault()), m.usdc(), m.asset()));
         TransitionReceiver impl = new TransitionReceiver(MIGRATOR);
         receiver = TransitionReceiver(
@@ -138,6 +150,8 @@ contract TransitionUpgradeForkTest is Test {
         (uint256 reserved1,) = V3BonusVault(b.bonusVault).reservedOf(holder);
         uint256 expected = v.burnTime < pool.bonusCutoff() ? amount * b.restakeBps / 10_000 : 0;
         assertEq(reserved1 - reserved0, expected, "the bonus by the burn time");
+        (, uint256 bonus,,) = pool.stakeInfo(holder);
+        assertEq(bonus, expected, "the bonus is credited into the rate");
         assertEq(IERC20(m.asset()).balanceOf(at_), 0);
         assertTrue(m.migrated(holder));
     }

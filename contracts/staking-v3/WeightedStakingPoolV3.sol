@@ -17,65 +17,69 @@ import "./interfaces/IStakingV3.sol";
 
 /**
  * @title WeightedStakingPoolV3
- * @notice The $ASSET staking pool of the staking v3 campaign: a SEPARATE, minimal contract
- *         (decision of 2026-11-10), not a copy of the v2 `WeightedStakingPool`. It holds each
- *         wallet's $ASSET principal for the window and pays it back. It pays no reward of its own:
- *         the v3 bonus is reserved in the `V3BonusVault` (by the `StakingMigrator` for a transition,
- *         by this pool for a direct stake: the new-stake bonus) and paid there, in $ASSET, after
- *         `endEpoch`.
+ * @notice The $ASSET staking pool of Road to Mainnet Staking (the staking v3 campaign). Since the
+ *         correction of 2026-12-10 it pays a USDC reward pool again, split after the end by
+ *         weight, and charges a penalty for leaving early, like the earlier campaign's
+ *         `WeightedStakingPool`, WITHOUT the signed multiplier: a wallet's weight is its
+ *         (principal + loyalty bonus) x the seconds it stays inside the window.
  *
- *  LIFECYCLE.
- *    - `stake(amount, deadline, signature)` before `endEpoch`: a direct stake, gated by an EIP-712
- *      `StakeVoucher(address user,uint256 nonce,uint256 deadline)` signed by {signer} (the backend
- *      key; domain "WeightedStakingPool" / "1", verifying contract = this proxy). The voucher says
- *      "this wallet may stake"; it carries no amount and no weight. Its nonce is the user's next
- *      {nonces} value and is spent by the call. THE NEW-STAKE BONUS (decision of 2026-11-12, time
- *      rule of 2026-11-17): when a bonus vault is linked and the stake comes before
- *      {bonusCutoff} (30 or more whole days left, {BONUS_MIN_DAYS_LEFT}), the stake reserves the
- *      full `amount * STAKE_BONUS_BPS / 10_000` (rounded down; NOT scaled by the days left);
- *      from the cutoff on (29 whole days left or fewer) it reserves NOTHING and still succeeds
- *      ({previewStakeBonus}). The reservation goes through the vault's `reserveStake` (route 4),
- *      unlocked at `endEpoch` and forfeited by an early `withdraw` like every v3 reservation. A
- *      bonus that rounds to zero reserves nothing. No cap limits the bonus (owner's decision of
- *      2026-11-12). Fail closed: a revert of the vault (`NotPool`) reverts the stake. {stakeFor}
- *      reserves nothing itself.
- *    - `stakeFor(user, amount)` before `endEpoch`: callable ONLY by the registered {migrator}. The
- *      tokens are pulled from the migrator and credited to `user`. No pool voucher is checked: the
- *      migrator has already verified the backend's `TransitionVoucher`.
- *    - `withdraw(amount)` before `endEpoch`: the principal back IN FULL (no penalty). The bonus
- *      vault is told through `onEarlyExit(user)` (fail closed: no `try`) and forfeits, for any
- *      amount withdrawn, the user's whole v3 reservation AND every LP reservation of the user that
- *      is still active (rule of 2026-11-12). The notification is sent before and after the
- *      activation alike.
- *    - `unstake()` after `endEpoch`: the whole principal. `emergencyUnstake()` after `endEpoch`:
- *      the same payout under its own event (kept on purpose; the contract is upgradeable, so it can
- *      be removed later).
+ *  THE RATE. A wallet's rate is `amount + bonus`: its $ASSET principal plus the loyalty bonus that
+ *  belongs to the stake. The bonus $ASSET itself is reserved and paid by the `V3BonusVault` after
+ *  `endEpoch`; here it only counts for the weight. It is credited in two ways:
+ *    - a direct {stake} before {bonusCutoff} adds its own new-stake bonus (`STAKE_BONUS_BPS`, 5 %)
+ *      to `bonus` and reserves the same amount in the vault (`reserveStake`);
+ *    - the migrator's routes reserve their bonus in the vault (`reserve`), and the vault then calls
+ *      {creditBonus} here. The LP part of a "join LP" bonus (`reserveLp`) is NOT credited.
+ *  `totalWeightedStaked` is the sum of every wallet's rate.
  *
- *  ACCOUNTING. The per-wallet principal is {stakes}(user) and the sum is {totalStaked}.
- *  `activationEpoch` gates no action: every gate above keys on `endEpoch` alone, and since
- *  2026-11-17 the bonus no longer reads it either (the 2026-11-12 day scale is gone). The UI and
- *  the indexer show it as the window's start.
+ *  THE WEIGHT. Weight accumulates as rate x seconds inside `[activationEpoch, endEpoch]`
+ *  ({_effectiveTime} clamps the clock to that window). Every change first checkpoints the global
+ *  and the wallet's accumulator (`_updateGlobal(); _updateUser(user)`), so no change counts
+ *  backwards. There is no multiplier and no signed weight.
  *
- *  THE 30-DAY BONUS RULE (2026-11-17). Every way into v3.0 (a direct {stake}, "stake more", and
- *  the migrator's three routes, the LP part of `moveToLp` included) earns its FULL bonus rate when
+ *  THE BURN DAY. A wallet that moves from Ethereum is weighted from the time of its burn: the
+ *  migrator's delivery module records the burn time of the holder for the current transaction
+ *  ({recordBurnTime}, transient storage, EIP-1153), and while it is set {stakeFor} and
+ *  {creditBonus} add `delta x (min(now, endEpoch) - max(burnTime, activationEpoch))` (when
+ *  positive) to the wallet's and to the total accumulated weight, `delta` being the amount added.
+ *  A direct {stake} never reads it.
+ *
+ *  THE REWARD. The owner (the timelock) funds the pool in `rewardToken` (USDC) with {addRewards}.
+ *  After the end {unstake} pays the whole principal and `totalRewards x walletWeight /
+ *  totalEffectiveWeight`, where the effective total is the accumulated total less the forfeited
+ *  weight. {emergencyUnstake} after the end pays the principal only and forfeits nothing: its
+ *  share stays in the denominator and is recovered by the owner with {recoverExcessRewards}.
+ *
+ *  LEAVING EARLY. {withdraw} before `endEpoch`, any amount:
+ *    - from `activationEpoch` on, a penalty on the withdrawn $ASSET falling in a straight line from
+ *      50 % ({MAX_PENALTY_BPS}) at the activation to 5 % ({MIN_PENALTY_BPS}) at the end, sent to
+ *      {penaltyReceiver} in the staking token; the wallet receives `amount - penalty`;
+ *    - from `activationEpoch` on, the weight of the withdrawn principal and of the whole bonus is
+ *      forfeited: `ceil(accumulatedWeight x (amount + bonus) / (principal + bonus))`, added to
+ *      `totalForfeitedWeight`, so the other wallets share the reward;
+ *    - always, the wallet's whole `bonus` here becomes 0 and the bonus vault is told through
+ *      `onEarlyExit(user)` (fail closed), which forfeits the locked reservation of the stake. The
+ *      LP part of a bonus is NOT touched (decision of 2026-12-10).
+ *    Before the activation there is no penalty and no weight to forfeit.
+ *
+ *  THE 30-DAY BONUS RULE (2026-11-17). Every way into the campaign earns its FULL bonus rate when
  *  `block.timestamp < bonusCutoff()` and NOTHING from then on. `bonusCutoff()` is
- *  `endEpoch - (BONUS_MIN_DAYS_LEFT - 1) days` = `endEpoch - 29 days`: before it,
- *  `ceil((endEpoch - block.timestamp) / 1 days) >= 30`. The migrator reads the cutoff from this
- *  pool, so {BONUS_MIN_DAYS_LEFT} is the one place the 30 is written.
+ *  `endEpoch - (BONUS_MIN_DAYS_LEFT - 1) days` = `endEpoch - 29 days`. The migrator reads the cutoff
+ *  from this pool, so {BONUS_MIN_DAYS_LEFT} is the one place the 30 is written.
  *
  *  THE BONUS VAULT LINK. While the window is open (`block.timestamp < endEpoch`) a linked bonus
- *  vault cannot be unlinked or replaced ({BonusVaultLocked}): an unlinked pool would let every early
- *  exit skip `onEarlyExit` and keep its reservation. If the bonus vault reverts, the recovery is an
- *  upgrade of the bonus vault, never an unlink. Linking one from zero is allowed at any time.
+ *  vault cannot be unlinked or replaced ({BonusVaultLocked}). Linking one from zero is allowed.
  *
- *  STORAGE. The live Sepolia stack #6 proxy was deployed with the v2-shaped layout (weight, USDC
- *  reward, penalty). Every field of that layout stays in place, under its old name (the upgrades
- *  validator refuses a renamed member), marked deprecated: never written by this implementation and
- *  never read. A fresh deploy leaves them zero.
+ *  STORAGE. The ERC-7201 namespace keeps the v2-shaped layout of the Sepolia stack #6 proxy, and
+ *  the reward, weight and penalty fields are written again under their old names and slots.
+ *  `StakeInfo.weight` is renamed `bonus`. `penaltyReceiver` is appended at the end. The accounting
+ *  is only correct on a proxy that held no stake when this implementation was installed (a fresh
+ *  deployment): the totals of a proxy upgraded with stakes in it would not include them.
  *
  *  ADMIN: owner (the timelock) only — upgrades, `setSigner`, `setMigrator`, `setBonusVault`,
- *  `recoverERC20` (any token; of the staking token only the surplus above {totalStaked}). Ownership is two-step and `renounceOwnership` reverts (it would freeze the
- *  upgrade path).
+ *  `addRewards`, `recoverExcessRewards`, `recoverERC20` (not the reward token; of the staking
+ *  token only the surplus above {totalStaked}). Ownership is two-step and `renounceOwnership`
+ *  reverts (it would freeze the upgrade path).
  */
 contract WeightedStakingPoolV3 is
     Initializable,
@@ -91,11 +95,12 @@ contract WeightedStakingPoolV3 is
     struct StakeInfo {
         /// The wallet's staked principal.
         uint256 amount;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
-        uint256 weight;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The loyalty bonus that belongs to the stake: counts in the rate, paid by the bonus vault.
+        /// @custom:oz-renamed-from weight
+        uint256 bonus;
+        /// The wallet's weight (rate x seconds) up to `lastUpdateTime`, less what it forfeited.
         uint256 accumulatedWeight;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The effective time of the wallet's last checkpoint.
         uint256 lastUpdateTime;
     }
 
@@ -109,51 +114,61 @@ contract WeightedStakingPoolV3 is
     uint16 public constant STAKE_BONUS_BPS = 500;
 
     /// @notice The fewest whole days left (`endEpoch - block.timestamp`, rounded up) at which an
-    ///         entry into v3.0 still earns its bonus, for a direct stake and for every migrator
-    ///         route alike (rule of 2026-11-17). The only place this number is written.
+    ///         entry still earns its bonus, for a direct stake and for every migrator route alike
+    ///         (rule of 2026-11-17). The only place this number is written.
     uint256 public constant BONUS_MIN_DAYS_LEFT = 30;
 
-    /// @dev The basis-point denominator of {STAKE_BONUS_BPS} (private: not part of the ABI).
-    uint256 private constant BPS = 10_000;
+    /// @notice The early-withdrawal penalty at `activationEpoch` (50 %).
+    uint256 public constant MAX_PENALTY_BPS = 5000;
+    /// @notice The early-withdrawal penalty just before `endEpoch` (5 %).
+    uint256 public constant MIN_PENALTY_BPS = 500;
+    /// @notice The basis-point denominator of every rate of this contract.
+    uint256 public constant BPS_DENOMINATOR = 10000;
+
+    /// @dev The base of the transient slots of {recordBurnTime}: the slot of a holder is
+    ///      `keccak256(abi.encode(holder, BURN_TIME_SLOT))`.
+    bytes32 private constant BURN_TIME_SLOT = keccak256("real.staking.transient.WeightedStakingPoolV3.burnTime");
 
     // ──────────────────────── Storage ──────────────────────────
 
     /// @custom:storage-location erc7201:real.staking.storage.WeightedStakingPoolV3
     struct PoolStorage {
         IERC20 stakingToken;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The reward token (USDC).
         IERC20 rewardToken;
         uint256 activationEpoch;
         uint256 endEpoch;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// `endEpoch - activationEpoch`, the penalty curve's length.
         uint256 poolDuration;
         address signer;
         uint256 totalStaked;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The sum of every wallet's rate (`amount + bonus`).
         uint256 totalWeightedStaked;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The total weight up to `globalLastUpdateTime` (forfeited weight included).
         uint256 totalAccumulatedWeight;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The weight early withdrawals forfeited.
         uint256 totalForfeitedWeight;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The effective time of the last global checkpoint.
         uint256 globalLastUpdateTime;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The reward pool: every {addRewards} amount.
         uint256 totalRewards;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The rewards paid by {unstake}.
         uint256 totalRewardsClaimed;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The staking token sent to the penalty receiver.
         uint256 totalPenalized;
         mapping(address => StakeInfo) stakes;
-        /// @dev deprecated 2026-11-10, v2 leftover, never written
+        /// The reward each wallet was paid.
         mapping(address => uint256) claimedRewards;
         /// Per-user `StakeVoucher` nonce: the next unused one.
         mapping(address => uint256) nonces;
-        /// The only caller of {stakeFor}. Zero closes the path.
+        /// The only caller of {stakeFor} and {recordBurnTime}. Zero closes the path.
         address migrator;
-        /// Notified by `withdraw` before `endEpoch`. Zero switches the notification off.
+        /// Notified by `withdraw` before `endEpoch`; the only caller of {creditBonus}.
         address bonusVault;
         /// @dev deprecated 2026-11-10, v2 leftover, never written
         bool rewardsWaived;
+        /// The receiver of the early-withdrawal penalty (APPENDED 2026-12-10).
+        address penaltyReceiver;
     }
 
     /// @dev keccak256(abi.encode(uint256(keccak256("real.staking.storage.WeightedStakingPoolV3")) - 1)) & ~0xff
@@ -169,17 +184,54 @@ contract WeightedStakingPoolV3 is
 
     /// @notice One-time setup on a fresh proxy.
     event PoolInitialized(address indexed stakingToken, uint256 activationEpoch, uint256 endEpoch, address signer);
+    /// @notice One-time setup of the reward and the penalty, beside {PoolInitialized}.
+    event RewardTermsInitialized(
+        address indexed rewardToken,
+        address indexed penaltyReceiver,
+        uint256 maxPenaltyBps,
+        uint256 minPenaltyBps,
+        uint256 bpsDenominator
+    );
     /// @notice `amount` was credited to `user` (a direct `stake` or a migrator `stakeFor`).
     event Staked(address indexed user, uint256 amount);
     /// @notice The migrator staked `amount` for `user` (emitted after {Staked}).
     event StakedFor(address indexed user, address indexed by, uint256 amount);
-    /// @notice `user` took `amount` back before `endEpoch`, in full; the bonus vault forfeits the
-    ///         user's v3 bonus and every active LP bonus of the user.
-    event Withdrawn(address indexed user, uint256 amount);
-    /// @notice `user` took the whole principal back after `endEpoch`.
-    event Unstaked(address indexed user, uint256 amount);
-    /// @notice `user` took the whole principal back after `endEpoch` through `emergencyUnstake`.
+    /// @notice `amount` of loyalty bonus was added to `user`'s rate (a direct stake's own bonus, or
+    ///         the bonus vault's {creditBonus}).
+    event BonusCredited(address indexed user, uint256 amount);
+    /// @notice A delivery dated `amount` of rate back to `burnTime`: `weight` was added to the
+    ///         wallet's and to the total accumulated weight.
+    event WeightBackdated(address indexed user, uint256 amount, uint256 burnTime, uint256 weight);
+    /// @notice `user` took `amount` back before `endEpoch`: `amount - penalty` to the user, `penalty`
+    ///         to the penalty receiver, `forfeitedWeight` left the wallet's weight.
+    event Withdrawn(address indexed user, uint256 amount, uint256 forfeitedWeight, uint256 penalty);
+    /// @notice `user` took the whole principal and `reward` back after `endEpoch`.
+    event Unstaked(
+        address indexed user,
+        uint256 amount,
+        uint256 reward,
+        uint256 claimedRewards,
+        uint256 userWeight,
+        uint256 totalEffectiveWeight
+    );
+    /// @notice `user` took the whole principal back after `endEpoch`, without a reward.
     event EmergencyUnstaked(address indexed user, uint256 amount);
+    /// @notice The reward pool grew by `amount` to `totalRewards`.
+    event RewardsAdded(uint256 amount, uint256 totalRewards);
+    /// @notice A wallet's state after a change (`bonus` = its loyalty bonus in the rate).
+    event StakeUpdated(
+        address indexed user, uint256 amount, uint256 bonus, uint256 accumulatedWeight, uint256 timestamp
+    );
+    /// @notice The global state after a change (`totalWeightedStaked` = the sum of the rates).
+    event GlobalUpdated(
+        uint256 totalStaked,
+        uint256 totalWeightedStaked,
+        uint256 totalAccumulatedWeight,
+        uint256 totalForfeitedWeight,
+        uint256 totalPenalized,
+        uint256 totalRewardsClaimed,
+        uint256 timestamp
+    );
     /// @notice A `StakeVoucher` nonce was spent.
     event NonceUsed(address indexed user, uint256 nonce);
     event SignerChanged(address indexed oldSigner, address indexed newSigner);
@@ -190,8 +242,10 @@ contract WeightedStakingPoolV3 is
 
     // ──────────────────────── Errors ───────────────────────────
 
-    /// @dev {stakeFor} called by someone other than the registered migrator.
+    /// @dev {stakeFor} or {recordBurnTime} called by someone other than the registered migrator.
     error NotMigrator(address caller, address migrator);
+    /// @dev {creditBonus} called by someone other than the linked bonus vault.
+    error NotBonusVault(address caller, address bonusVault);
     /// @dev `renounceOwnership` is disabled: it would freeze the upgrade path forever.
     error RenounceDisabled();
     /// @dev {setBonusVault} would unlink or replace `current` before `endEpoch`.
@@ -208,26 +262,32 @@ contract WeightedStakingPoolV3 is
 
     /**
      * @notice One-time setup on the proxy, in its own deployment transaction.
-     * @param owner_ The owner: the deployer while the deploy script wires the three v3 contracts,
-     *        then the `LPTimelock` (two-step handover).
+     * @param owner_ The owner: the deployer while the deploy script wires the v3 contracts, then
+     *        the `LPTimelock` (two-step handover).
      * @param stakingToken_ $ASSET.
-     * @param activationEpoch_ Start of the window: it gates nothing.
+     * @param rewardToken_ The reward token (USDC), funded by {addRewards}.
+     * @param activationEpoch_ Start of the window: weight and the penalty start here.
      * @param endEpoch_ End of the window; also the bonus unlock time.
      * @param signer_ The `StakeVoucher` signer (the backend key).
-     * @dev The migrator and the bonus vault do not exist yet when the pool is deployed (both take
-     *      the pool's address in their own initializer); the deploy script links them afterwards
-     *      with {setMigrator} and {setBonusVault}.
+     * @param penaltyReceiver_ The receiver of the early-withdrawal penalty.
+     * @dev The migrator and the bonus vault do not exist yet when the pool is deployed; the deploy
+     *      script links them afterwards with {setMigrator} and {setBonusVault}.
      */
     function initialize(
         address owner_,
         address stakingToken_,
+        address rewardToken_,
         uint256 activationEpoch_,
         uint256 endEpoch_,
-        address signer_
+        address signer_,
+        address penaltyReceiver_
     ) external initializer {
         require(stakingToken_ != address(0), "Invalid staking token");
+        require(rewardToken_ != address(0), "Invalid reward token");
+        require(stakingToken_ != rewardToken_, "Tokens must be different");
         require(endEpoch_ > activationEpoch_, "End must be after activation");
         require(signer_ != address(0), "Invalid signer");
+        require(penaltyReceiver_ != address(0), "Invalid penalty receiver");
 
         __Ownable_init(owner_);
         __Ownable2Step_init();
@@ -235,11 +295,18 @@ contract WeightedStakingPoolV3 is
 
         PoolStorage storage $ = _poolStorage();
         $.stakingToken = IERC20(stakingToken_);
+        $.rewardToken = IERC20(rewardToken_);
         $.activationEpoch = activationEpoch_;
         $.endEpoch = endEpoch_;
+        $.poolDuration = endEpoch_ - activationEpoch_;
+        $.globalLastUpdateTime = activationEpoch_;
         $.signer = signer_;
+        $.penaltyReceiver = penaltyReceiver_;
 
         emit PoolInitialized(stakingToken_, activationEpoch_, endEpoch_, signer_);
+        emit RewardTermsInitialized(
+            rewardToken_, penaltyReceiver_, MAX_PENALTY_BPS, MIN_PENALTY_BPS, BPS_DENOMINATOR
+        );
         emit SignerChanged(address(0), signer_);
     }
 
@@ -247,8 +314,9 @@ contract WeightedStakingPoolV3 is
 
     /**
      * @notice Stake `amount` before `endEpoch`, with the backend's `StakeVoucher` for the caller.
-     *         With a bonus vault linked, it also reserves the new-stake bonus ({previewStakeBonus})
-     *         for the caller; the stake reverts with the vault (`NotPool`).
+     *         With a bonus vault linked and before {bonusCutoff}, the new-stake bonus
+     *         ({previewStakeBonus}) is added to the caller's rate and reserved in the vault; the
+     *         stake reverts with the vault (`NotPool`).
      * @param amount Tokens pulled from the caller.
      * @param deadline The voucher's expiry (unix seconds).
      * @param signature The signer's EIP-712 signature over (caller, the caller's next nonce, deadline).
@@ -265,21 +333,29 @@ contract WeightedStakingPoolV3 is
         require(ECDSA.recover(digest, signature) == $.signer, "Invalid signature");
         emit NonceUsed(msg.sender, nonce);
 
+        _updateGlobal();
+        _updateUser(msg.sender);
         _credit(msg.sender, amount);
 
-        // The new-stake bonus (2026-11-12), after every state change of the stake. Fail closed: a
+        // The new-stake bonus (2026-11-12): in the rate here, reserved in the vault. Fail closed: a
         // revert of the bonus vault (`NotPool`) reverts the stake.
         address bonusVault_ = $.bonusVault;
         if (bonusVault_ != address(0)) {
             uint256 bonus = _stakeBonus(amount);
             if (bonus > 0) {
+                _addBonus(msg.sender, bonus);
                 IV3BonusVaultStakeBonus(bonusVault_).reserveStake(msg.sender, bonus, SafeCast.toUint64($.endEpoch));
             }
         }
+
+        _emitStakeUpdated(msg.sender);
+        _emitGlobal();
     }
 
     /**
-     * @notice Stake `amount` for `user`, pulled from the caller. Only the registered migrator.
+     * @notice Stake `amount` for `user`, pulled from the caller. Only the registered migrator. A
+     *         burn time recorded for `user` in this transaction ({recordBurnTime}) dates the weight
+     *         of `amount` back to the burn.
      * @param user The staker credited.
      * @param amount Tokens pulled from the migrator.
      */
@@ -291,24 +367,87 @@ contract WeightedStakingPoolV3 is
         require(block.timestamp < $.endEpoch, "Pool has ended");
         require(amount > 0, "Amount must be > 0");
 
+        _updateGlobal();
+        _updateUser(user);
         _credit(user, amount);
+        _backdate(user, amount);
         emit StakedFor(user, msg.sender, amount);
+
+        _emitStakeUpdated(user);
+        _emitGlobal();
     }
 
-    /// @notice Withdraw before `endEpoch`, any amount. The principal is returned IN FULL; the
-    ///         bonus vault forfeits the user's whole v3 bonus reservation AND every LP bonus
-    ///         reservation of the user that is still active (rule of 2026-11-12).
+    /**
+     * @notice Adds `amount` of loyalty bonus to `user`'s rate: the bonus the vault just reserved for
+     *         the stake (the migrator's `reserve`). Only the linked bonus vault. A burn time recorded
+     *         for `user` in this transaction dates its weight back to the burn, like {stakeFor}.
+     */
+    function creditBonus(address user, uint256 amount) external nonReentrant {
+        PoolStorage storage $ = _poolStorage();
+        address bonusVault_ = $.bonusVault;
+        if (msg.sender != bonusVault_) revert NotBonusVault(msg.sender, bonusVault_);
+        require(user != address(0), "Invalid user");
+        require(block.timestamp < $.endEpoch, "Pool has ended");
+        require(amount > 0, "Amount must be > 0");
+
+        _updateGlobal();
+        _updateUser(user);
+        _addBonus(user, amount);
+        _backdate(user, amount);
+
+        _emitStakeUpdated(user);
+        _emitGlobal();
+    }
+
+    /**
+     * @notice Records `burnTime` as the burn time of `holder` for the current transaction only
+     *         (transient storage). Only the registered migrator: its delivery module calls it with
+     *         the delivery voucher's checked `burnTime` before it stakes and reserves for `holder`.
+     */
+    function recordBurnTime(address holder, uint256 burnTime) external {
+        address migrator_ = _poolStorage().migrator;
+        if (msg.sender != migrator_) revert NotMigrator(msg.sender, migrator_);
+        bytes32 slot = _burnTimeSlot(holder);
+        assembly {
+            tstore(slot, burnTime)
+        }
+    }
+
+    /**
+     * @notice Withdraw before `endEpoch`, any amount. From `activationEpoch` on: the penalty on
+     *         `amount` goes to {penaltyReceiver} and the weight of `amount` and of the whole bonus is
+     *         forfeited. Always: the wallet's bonus becomes 0 and the bonus vault forfeits the
+     *         locked reservation of the stake (`onEarlyExit`, fail closed).
+     */
     function withdraw(uint256 amount) external nonReentrant {
         PoolStorage storage $ = _poolStorage();
         require(block.timestamp < $.endEpoch, "Use unstake after pool ends");
         require(amount > 0, "Amount must be > 0");
 
+        _updateGlobal();
+        _updateUser(msg.sender);
+
         StakeInfo storage info = $.stakes[msg.sender];
         require(info.amount > 0, "Nothing to withdraw");
         require(amount <= info.amount, "Amount exceeds stake");
 
+        uint256 bonus = info.bonus;
+        uint256 leaving = amount + bonus;
+        uint256 forfeitedWeight;
+        uint256 penalty;
+        if (block.timestamp >= $.activationEpoch) {
+            forfeitedWeight = Math.mulDiv(info.accumulatedWeight, leaving, info.amount + bonus, Math.Rounding.Ceil);
+            if (forfeitedWeight > info.accumulatedWeight) forfeitedWeight = info.accumulatedWeight;
+            info.accumulatedWeight -= forfeitedWeight;
+            $.totalForfeitedWeight += forfeitedWeight;
+            penalty = _calculatePenalty(amount);
+        }
+
         info.amount -= amount;
+        info.bonus = 0;
         $.totalStaked -= amount;
+        $.totalWeightedStaked -= leaving;
+        $.totalPenalized += penalty;
 
         // After every state change, before any token leaves: the bonus is forfeited (fail closed).
         address bonusVault_ = $.bonusVault;
@@ -316,20 +455,72 @@ contract WeightedStakingPoolV3 is
             IV3BonusVaultEarlyExit(bonusVault_).onEarlyExit(msg.sender);
         }
 
+        if (penalty > 0) $.stakingToken.safeTransfer($.penaltyReceiver, penalty);
+        $.stakingToken.safeTransfer(msg.sender, amount - penalty);
+
+        emit Withdrawn(msg.sender, amount, forfeitedWeight, penalty);
+        _emitStakeUpdated(msg.sender);
+        _emitGlobal();
+    }
+
+    /// @notice After `endEpoch`: the whole principal and the wallet's share of the reward pool.
+    ///         Reverts until the reward pool is funded ({emergencyUnstake} does not).
+    function unstake() external nonReentrant returns (uint256 reward) {
+        PoolStorage storage $ = _poolStorage();
+        require(block.timestamp >= $.endEpoch, "Pool not ended yet");
+        require($.totalRewards > 0, "Rewards not funded");
+
+        _updateGlobal();
+        _updateUser(msg.sender);
+
+        StakeInfo storage info = $.stakes[msg.sender];
+        uint256 amount = info.amount;
+        require(amount > 0, "Nothing to unstake");
+
+        uint256 userWeight = info.accumulatedWeight;
+        uint256 totalEffective = _totalEffectiveWeight();
+        if (totalEffective > 0) reward = Math.mulDiv($.totalRewards, userWeight, totalEffective);
+
+        $.totalWeightedStaked -= amount + info.bonus;
+        info.amount = 0;
+        info.bonus = 0;
+        info.accumulatedWeight = 0;
+        $.totalStaked -= amount;
+        $.totalRewardsClaimed += reward;
+        $.claimedRewards[msg.sender] += reward;
+
         $.stakingToken.safeTransfer(msg.sender, amount);
-        emit Withdrawn(msg.sender, amount);
+        if (reward > 0) $.rewardToken.safeTransfer(msg.sender, reward);
+
+        emit Unstaked(msg.sender, amount, reward, $.claimedRewards[msg.sender], userWeight, totalEffective);
+        _emitStakeUpdated(msg.sender);
+        _emitGlobal();
     }
 
-    /// @notice After `endEpoch`: the whole principal back.
-    function unstake() external nonReentrant {
-        uint256 amount = _exit();
-        emit Unstaked(msg.sender, amount);
-    }
-
-    /// @notice After `endEpoch`: the whole principal back (the same payout as {unstake}).
+    /// @notice After `endEpoch`: the whole principal, no reward. The wallet's weight is not
+    ///         forfeited: its share stays in the denominator and is never paid.
     function emergencyUnstake() external nonReentrant {
-        uint256 amount = _exit();
+        PoolStorage storage $ = _poolStorage();
+        require(block.timestamp >= $.endEpoch, "Pool not ended yet");
+
+        StakeInfo storage info = $.stakes[msg.sender];
+        uint256 amount = info.amount;
+        require(amount > 0, "Nothing to unstake");
+
+        _updateGlobal();
+
+        $.totalWeightedStaked -= amount + info.bonus;
+        info.amount = 0;
+        info.bonus = 0;
+        info.accumulatedWeight = 0;
+        info.lastUpdateTime = 0;
+        $.totalStaked -= amount;
+
+        $.stakingToken.safeTransfer(msg.sender, amount);
+
         emit EmergencyUnstaked(msg.sender, amount);
+        _emitStakeUpdated(msg.sender);
+        _emitGlobal();
     }
 
     // ──────────────────────── Owner functions ──────────────────
@@ -351,8 +542,7 @@ contract WeightedStakingPoolV3 is
 
     /// @notice Sets the bonus vault notified by an early `withdraw`. Before `endEpoch` a linked vault
     ///         can be neither unlinked (zero) nor replaced ({BonusVaultLocked}); linking one from
-    ///         zero is always allowed, and after the end any change is. If the bonus vault reverts,
-    ///         the recovery is an upgrade of the bonus vault, never an unlink.
+    ///         zero is always allowed, and after the end any change is.
     function setBonusVault(address bonusVault_) external onlyOwner {
         PoolStorage storage $ = _poolStorage();
         address current = $.bonusVault;
@@ -363,12 +553,38 @@ contract WeightedStakingPoolV3 is
         $.bonusVault = bonusVault_;
     }
 
-    /// @notice Recover ERC20 tokens sent here by mistake, to the owner. Any token in full (USDC
-    ///         from the v2-era reward slot included); of the staking token only the surplus
-    ///         `balanceOf(this) - totalStaked` (a plain transfer), never a staked principal
-    ///         ({SurplusExceeded} above it).
+    /// @notice Fund the reward pool: `amount` of the reward token pulled from the caller (the owner).
+    function addRewards(uint256 amount) external onlyOwner {
+        require(amount > 0, "Amount must be > 0");
+        PoolStorage storage $ = _poolStorage();
+        $.rewardToken.safeTransferFrom(msg.sender, address(this), amount);
+        $.totalRewards += amount;
+        emit RewardsAdded(amount, $.totalRewards);
+    }
+
+    /// @notice After the end: the reward token above what is still owed to the wallets that have
+    ///         not unstaked yet, or the whole balance once no principal or no weight is left.
+    function recoverExcessRewards() external onlyOwner {
+        PoolStorage storage $ = _poolStorage();
+        require(block.timestamp >= $.endEpoch, "Pool not ended yet");
+        uint256 balance = $.rewardToken.balanceOf(address(this));
+        uint256 recoverable;
+        if (_totalEffectiveWeight() == 0 || $.totalStaked == 0) {
+            recoverable = balance;
+        } else {
+            uint256 outstanding = $.totalRewards - $.totalRewardsClaimed;
+            recoverable = balance > outstanding ? balance - outstanding : 0;
+        }
+        require(recoverable > 0, "Nothing to recover");
+        $.rewardToken.safeTransfer(owner(), recoverable);
+    }
+
+    /// @notice Recover ERC20 tokens sent here by mistake, to the owner. Never the reward token
+    ///         ({recoverExcessRewards} is its only way out); of the staking token only the surplus
+    ///         `balanceOf(this) - totalStaked` ({SurplusExceeded} above it).
     function recoverERC20(address token, uint256 amount) external onlyOwner {
         PoolStorage storage $ = _poolStorage();
+        require(token != address($.rewardToken), "Cannot recover reward token");
         if (token == address($.stakingToken)) {
             uint256 balance = $.stakingToken.balanceOf(address(this));
             uint256 available = balance > $.totalStaked ? balance - $.totalStaked : 0;
@@ -391,7 +607,11 @@ contract WeightedStakingPoolV3 is
         return address(_poolStorage().stakingToken);
     }
 
-    /// @notice The window's start: it gates no action.
+    function rewardToken() external view returns (address) {
+        return address(_poolStorage().rewardToken);
+    }
+
+    /// @notice The window's start: weight and the penalty start here.
     function activationEpoch() external view returns (uint256) {
         return _poolStorage().activationEpoch;
     }
@@ -400,12 +620,18 @@ contract WeightedStakingPoolV3 is
         return _poolStorage().endEpoch;
     }
 
+    function poolDuration() external view returns (uint256) {
+        return _poolStorage().poolDuration;
+    }
+
+    function penaltyReceiver() external view returns (address) {
+        return _poolStorage().penaltyReceiver;
+    }
+
     /**
-     * @notice The moment from which an entry into v3.0 earns no bonus: `endEpoch - 29 days`
-     *         (`BONUS_MIN_DAYS_LEFT - 1` whole days before the end). Strictly before it at least
-     *         30 whole days (rounded up) are left and the full rate applies; at it and after it,
-     *         nothing. Zero when `endEpoch` is itself earlier than 29 days (no bonus ever). The
-     *         `StakingMigrator` reads it for its three routes (rule of 2026-11-17).
+     * @notice The moment from which an entry earns no bonus: `endEpoch - 29 days`
+     *         (`BONUS_MIN_DAYS_LEFT - 1` whole days before the end). Zero when `endEpoch` is itself
+     *         earlier than 29 days (no bonus ever). The `StakingMigrator` reads it.
      */
     function bonusCutoff() public view returns (uint256) {
         uint256 end = _poolStorage().endEpoch;
@@ -414,11 +640,9 @@ contract WeightedStakingPoolV3 is
     }
 
     /**
-     * @notice The new-stake bonus a direct {stake} of `amount` would reserve now: the full
-     *         `amount * STAKE_BONUS_BPS / 10_000`, rounded down, while `block.timestamp <
-     *         bonusCutoff()` (30 or more whole days left), and zero from {bonusCutoff} on (29 whole
-     *         days left or fewer, the end included; rule of 2026-11-17) and while no bonus vault is
-     *         linked (the stake then reserves nothing).
+     * @notice The new-stake bonus a direct {stake} of `amount` would add now: the full
+     *         `amount * STAKE_BONUS_BPS / 10_000`, rounded down, before {bonusCutoff}, zero from it
+     *         on and while no bonus vault is linked.
      */
     function previewStakeBonus(uint256 amount) external view returns (uint256) {
         if (_poolStorage().bonusVault == address(0)) return 0;
@@ -441,9 +665,53 @@ contract WeightedStakingPoolV3 is
         return _poolStorage().totalStaked;
     }
 
+    /// @notice The sum of every wallet's rate (`amount + bonus`).
+    function totalWeightedStaked() external view returns (uint256) {
+        return _poolStorage().totalWeightedStaked;
+    }
+
+    function totalAccumulatedWeight() external view returns (uint256) {
+        return _poolStorage().totalAccumulatedWeight;
+    }
+
+    function totalForfeitedWeight() external view returns (uint256) {
+        return _poolStorage().totalForfeitedWeight;
+    }
+
+    function globalLastUpdateTime() external view returns (uint256) {
+        return _poolStorage().globalLastUpdateTime;
+    }
+
+    function totalRewards() external view returns (uint256) {
+        return _poolStorage().totalRewards;
+    }
+
+    function totalRewardsClaimed() external view returns (uint256) {
+        return _poolStorage().totalRewardsClaimed;
+    }
+
+    function totalPenalized() external view returns (uint256) {
+        return _poolStorage().totalPenalized;
+    }
+
     /// @notice The wallet's staked principal.
     function stakes(address user) external view returns (uint256 amount) {
         return _poolStorage().stakes[user].amount;
+    }
+
+    /// @notice The wallet's whole record: principal, loyalty bonus in the rate, accumulated weight
+    ///         and the effective time of its last checkpoint.
+    function stakeInfo(address user)
+        external
+        view
+        returns (uint256 amount, uint256 bonus, uint256 accumulatedWeight, uint256 lastUpdateTime)
+    {
+        StakeInfo storage info = _poolStorage().stakes[user];
+        return (info.amount, info.bonus, info.accumulatedWeight, info.lastUpdateTime);
+    }
+
+    function claimedRewards(address user) external view returns (uint256) {
+        return _poolStorage().claimedRewards[user];
     }
 
     /// @notice The wallet's next `StakeVoucher` nonce.
@@ -451,33 +719,159 @@ contract WeightedStakingPoolV3 is
         return _poolStorage().nonces[user];
     }
 
+    /// @notice The wallet's weight now (its accumulated weight plus the part since its checkpoint).
+    function getUserWeight(address user) public view returns (uint256 w) {
+        StakeInfo storage info = _poolStorage().stakes[user];
+        uint256 t = _effectiveTime();
+        w = info.accumulatedWeight;
+        uint256 rate = info.amount + info.bonus;
+        if (rate > 0 && t > info.lastUpdateTime) w += rate * (t - info.lastUpdateTime);
+    }
+
+    /// @notice The total weight now, less the forfeited weight: the reward's denominator.
+    function getTotalEffectiveWeight() external view returns (uint256) {
+        return _totalEffectiveWeight();
+    }
+
+    /// @notice The wallet's share of the reward pool as it stands now.
+    function getPendingReward(address user) external view returns (uint256) {
+        PoolStorage storage $ = _poolStorage();
+        uint256 totalEffective = _totalEffectiveWeight();
+        if (totalEffective == 0 || $.totalRewards == 0) return 0;
+        return Math.mulDiv($.totalRewards, getUserWeight(user), totalEffective);
+    }
+
+    /// @notice The penalty rate of a withdrawal now, in basis points (0 before the activation and
+    ///         from the end on).
+    function getCurrentPenaltyPct() external view returns (uint256) {
+        PoolStorage storage $ = _poolStorage();
+        if (block.timestamp < $.activationEpoch || block.timestamp >= $.endEpoch) return 0;
+        uint256 remaining = $.endEpoch - block.timestamp;
+        return MIN_PENALTY_BPS + ((MAX_PENALTY_BPS - MIN_PENALTY_BPS) * remaining) / $.poolDuration;
+    }
+
+    /// @notice The penalty a withdrawal of the wallet's whole principal would pay now.
+    function getCurrentPenalty(address user) external view returns (uint256) {
+        uint256 amount = _poolStorage().stakes[user].amount;
+        if (amount == 0) return 0;
+        return _calculatePenalty(amount);
+    }
+
     // ──────────────────────── Internal helpers ─────────────────
 
-    /// @dev The shared tail of `stake` and `stakeFor`: pull from `msg.sender`, credit `user`.
+    /// @dev The clock clamped to `[activationEpoch, endEpoch]`.
+    function _effectiveTime() private view returns (uint256) {
+        PoolStorage storage $ = _poolStorage();
+        if (block.timestamp <= $.activationEpoch) return $.activationEpoch;
+        if (block.timestamp >= $.endEpoch) return $.endEpoch;
+        return block.timestamp;
+    }
+
+    function _updateGlobal() private {
+        PoolStorage storage $ = _poolStorage();
+        uint256 t = _effectiveTime();
+        if (t > $.globalLastUpdateTime && $.totalWeightedStaked > 0) {
+            $.totalAccumulatedWeight += $.totalWeightedStaked * (t - $.globalLastUpdateTime);
+        }
+        $.globalLastUpdateTime = t;
+    }
+
+    function _updateUser(address user) private {
+        StakeInfo storage info = _poolStorage().stakes[user];
+        uint256 t = _effectiveTime();
+        uint256 rate = info.amount + info.bonus;
+        if (rate > 0 && t > info.lastUpdateTime) {
+            info.accumulatedWeight += rate * (t - info.lastUpdateTime);
+        }
+        info.lastUpdateTime = t;
+    }
+
+    function _totalEffectiveWeight() private view returns (uint256) {
+        PoolStorage storage $ = _poolStorage();
+        uint256 t = _effectiveTime();
+        uint256 total = $.totalAccumulatedWeight;
+        if ($.totalWeightedStaked > 0 && t > $.globalLastUpdateTime) {
+            total += $.totalWeightedStaked * (t - $.globalLastUpdateTime);
+        }
+        return total - $.totalForfeitedWeight;
+    }
+
+    /// @dev 50 % at `activationEpoch` falling in a straight line to 5 % at `endEpoch`; zero
+    ///      before the activation and from the end on.
+    function _calculatePenalty(uint256 amount) private view returns (uint256) {
+        PoolStorage storage $ = _poolStorage();
+        if (block.timestamp < $.activationEpoch || block.timestamp >= $.endEpoch) return 0;
+        uint256 remaining = $.endEpoch - block.timestamp;
+        uint256 spread = MAX_PENALTY_BPS - MIN_PENALTY_BPS;
+        return Math.mulDiv(
+            amount, spread * remaining + MIN_PENALTY_BPS * $.poolDuration, $.poolDuration * BPS_DENOMINATOR
+        );
+    }
+
+    /// @dev The shared tail of `stake` and `stakeFor`, after the checkpoint: pull from
+    ///      `msg.sender`, credit `user`'s principal and rate.
     function _credit(address user, uint256 amount) private {
         PoolStorage storage $ = _poolStorage();
         $.stakingToken.safeTransferFrom(msg.sender, address(this), amount);
         $.stakes[user].amount += amount;
         $.totalStaked += amount;
+        $.totalWeightedStaked += amount;
         emit Staked(user, amount);
     }
 
-    /// @dev The new-stake bonus of `amount` at the current block time ({previewStakeBonus}): the
-    ///      full rate before {bonusCutoff}, zero from it on (and so from the end on).
-    function _stakeBonus(uint256 amount) private view returns (uint256) {
-        if (block.timestamp >= bonusCutoff()) return 0;
-        return Math.mulDiv(amount, STAKE_BONUS_BPS, BPS);
+    /// @dev After the checkpoint: `amount` of loyalty bonus into `user`'s rate.
+    function _addBonus(address user, uint256 amount) private {
+        PoolStorage storage $ = _poolStorage();
+        $.stakes[user].bonus += amount;
+        $.totalWeightedStaked += amount;
+        emit BonusCredited(user, amount);
     }
 
-    /// @dev The shared body of `unstake` and `emergencyUnstake`: after the end, pay the whole stake.
-    function _exit() private returns (uint256 amount) {
+    /// @dev The burn day: with a burn time recorded for `user` in this transaction, the weight of
+    ///      `amount` from `max(burnTime, activationEpoch)` to the effective time now is added to the
+    ///      wallet and to the total.
+    function _backdate(address user, uint256 amount) private {
+        bytes32 slot = _burnTimeSlot(user);
+        uint256 burnTime;
+        assembly {
+            burnTime := tload(slot)
+        }
+        if (burnTime == 0) return;
         PoolStorage storage $ = _poolStorage();
-        require(block.timestamp >= $.endEpoch, "Pool not ended yet");
-        StakeInfo storage info = $.stakes[msg.sender];
-        amount = info.amount;
-        require(amount > 0, "Nothing to unstake");
-        info.amount = 0;
-        $.totalStaked -= amount;
-        $.stakingToken.safeTransfer(msg.sender, amount);
+        uint256 from = Math.max(burnTime, $.activationEpoch);
+        uint256 to = _effectiveTime();
+        if (to <= from) return;
+        uint256 weight = amount * (to - from);
+        $.stakes[user].accumulatedWeight += weight;
+        $.totalAccumulatedWeight += weight;
+        emit WeightBackdated(user, amount, burnTime, weight);
+    }
+
+    function _burnTimeSlot(address holder) private pure returns (bytes32) {
+        return keccak256(abi.encode(holder, BURN_TIME_SLOT));
+    }
+
+    /// @dev The new-stake bonus of `amount` at the current block time ({previewStakeBonus}).
+    function _stakeBonus(uint256 amount) private view returns (uint256) {
+        if (block.timestamp >= bonusCutoff()) return 0;
+        return Math.mulDiv(amount, STAKE_BONUS_BPS, BPS_DENOMINATOR);
+    }
+
+    function _emitStakeUpdated(address user) private {
+        StakeInfo storage info = _poolStorage().stakes[user];
+        emit StakeUpdated(user, info.amount, info.bonus, info.accumulatedWeight, _effectiveTime());
+    }
+
+    function _emitGlobal() private {
+        PoolStorage storage $ = _poolStorage();
+        emit GlobalUpdated(
+            $.totalStaked,
+            $.totalWeightedStaked,
+            $.totalAccumulatedWeight,
+            $.totalForfeitedWeight,
+            $.totalPenalized,
+            $.totalRewardsClaimed,
+            _effectiveTime()
+        );
     }
 }

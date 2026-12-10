@@ -44,7 +44,10 @@ interface IV3BonusLpVault {
  *    - the v3 reservation of a user: one running amount per user and the latest unlock time,
  *      written by the migrator ({reserve}, routes 1 to 3) and by the v3 pool ({reserveStake},
  *      route 4 = {ROUTE_STAKE}: the new-stake bonus of a direct `stake`, see the pool). Both add to
- *      the same amount. A stake that stays to the end keeps it.
+ *      the same amount. A stake that stays to the end keeps it. Since 2026-12-10 (Road to Mainnet
+ *      Staking) this bonus also counts in the wallet's rate in the pool: {reserve} credits it to
+ *      the pool with `creditBonus(user, amount)` (fail closed), and the pool adds a direct stake's
+ *      bonus itself before it calls {reserveStake}, which therefore does not call back.
  *    - the LP reservation of one position ({reserveLp}, the migrator only), keyed by the position's tokenId, with the
  *      exact semantics of `BonusEscrow`: the LP vault's {onRebalance} moves it to the new tokenId,
  *      scaled by min(1, valueNew / valueOld) at the vault's TWAP, so it never grows; the vault's
@@ -55,13 +58,11 @@ interface IV3BonusLpVault {
  *      vault for its user, and never when it is DEAD (a failed `onUnstake` before the unlock);
  *      see "A MISSED NOTIFICATION" below.
  *
- *  LEAVING EARLY (rule of 2026-11-12). A `withdraw` from the v3 pool before its end, of any amount,
- *  calls {onEarlyExit}, which forfeits BOTH parts of that user: the WHOLE v3 reservation (while it
- *  is still locked) AND every LP reservation of the user that is still ACTIVE (recorded, not
- *  claimed, not forfeited, before its unlock). A forfeited LP record stays forfeited: the vault's
- *  later {onUnstake} / {onRebalance} for it and {reconcileLp} are no-ops, and it never pays. The
- *  reverse does not hold: an LP unstake before the unlock forfeits only that LP reservation, and the
- *  v3 reservation is kept.
+ *  LEAVING EARLY (decision of 2026-12-10, replacing the rule of 2026-11-12 that forfeited both
+ *  parts). A `withdraw` from the v3 pool before its end, of any amount, calls {onEarlyExit}, which
+ *  forfeits ONLY the bonus of the stake: the WHOLE v3 reservation of that user, while it is still
+ *  locked. The LP reservations of the user are not touched: each stays with its LP position. An LP
+ *  unstake before the unlock forfeits only that LP reservation, and the v3 reservation is kept.
  *
  *  RESERVE NOW, FUND LATER. No tokens move at the transition and no balance is checked there. The
  *  company funds this contract with $ASSET ({fund}, or a plain transfer) any time before the end.
@@ -253,7 +254,8 @@ contract V3BonusVault is
      * @param owner_ The deployer while the deploy script wires the v3 contracts, then the timelock.
      * @param bonusToken_ $ASSET.
      * @param migrator_ The `StakingMigrator` proxy, or zero when it is wired later.
-     * @param pool_ The `WeightedStakingPoolV3` proxy (the {onEarlyExit} and {reserveStake} caller).
+     * @param pool_ The `WeightedStakingPoolV3` proxy (the {onEarlyExit} and {reserveStake} caller,
+     *        and the pool {reserve} credits with `creditBonus`).
      * @param vault_ The `LPStakingVault` proxy (the {onUnstake} / {onRebalance} caller). Its pool
      *        must hold `bonusToken_`.
      */
@@ -343,11 +345,14 @@ contract V3BonusVault is
     // ──────────────────────── Migrator functions ───────────────
 
     /**
-     * @notice Adds `amount` to `user`'s v3 reservation. The unlock time only ever moves later.
+     * @notice Adds `amount` to `user`'s v3 reservation and credits it to `user`'s rate in the pool
+     *         (`creditBonus`, fail closed: a revert of the pool reverts the reservation). The unlock
+     *         time only ever moves later.
      * @param route The transition route that earned it (1 compound, 2 join LP, 3 restake); event only.
      */
     function reserve(address user, uint256 amount, uint64 unlockAt, uint8 route) external onlyMigrator {
         _reserveV3(user, amount, unlockAt, route);
+        IWeightedStakingPoolV3Bonus(_bonusStorage().pool).creditBonus(user, amount);
     }
 
     /// @notice Records the bonus of the LP position `tokenId`, credited to `user`. One per tokenId.
@@ -377,7 +382,8 @@ contract V3BonusVault is
      *         stake made directly in the v3 pool, with exactly the semantics of {reserve} (the
      *         running amount, the unlock time only moves later, no cap on the amount) and the event
      *         `BonusReserved(user, amount, unlockAt, 4)` ({ROUTE_STAKE}). Only the registered pool
-     *         ({NotPool}); a revert reverts the stake.
+     *         ({NotPool}); a revert reverts the stake. It does not call `creditBonus`: the pool has
+     *         already added the bonus to the rate.
      */
     function reserveStake(address user, uint256 amount, uint64 unlockAt) external {
         address pool_ = _bonusStorage().pool;
@@ -388,21 +394,13 @@ contract V3BonusVault is
     // ──────────────────────── Pool notification ────────────────
 
     /**
-     * @notice `user` withdrew from the v3 pool before its end (any amount, partial or full). Rule of
-     *         2026-11-12: leaving v3 early forfeits BOTH parts — the whole v3 reservation while it
-     *         is still locked ({BonusForfeited}), AND every LP reservation of `user` that is still
-     *         ACTIVE (recorded, not claimed, not forfeited, before its own unlock), each with
-     *         {LpBonusForfeited}. A claimed, forfeited or unlocked LP record is left as it is. The
-     *         reverse does not hold: an LP unstake before the end forfeits only that LP reservation.
+     * @notice `user` withdrew from the v3 pool before its end (any amount, partial or full).
+     *         Decision of 2026-12-10: leaving the pool early forfeits ONLY the bonus of the stake,
+     *         the whole v3 reservation while it is still locked ({BonusForfeited}). The LP
+     *         reservations of `user` are not touched: each stays with its LP position, and only an
+     *         LP unstake before its unlock forfeits it.
      * @dev The pool calls this fail closed, before the principal leaves, so it must never revert
-     *      for a reason of its own: storage reads and writes only, no external call. The loop is
-     *      bounded by `lpTokens[user].length`. Only {reserveLp} appends to that list (a rebalance
-     *      rewrites its entry in place), only the migrator calls {reserveLp}, and the migrator
-     *      reserves at most ONE LP position per wallet: {moveToLp} mints one position, and its
-     *      one-transition rule (`migrated[user]`, {AlreadyMigrated}) refuses every later route
-     *      call of the same wallet. So under one migrator the list holds at most one entry per
-     *      user (a migrator the owner links later, with its own `migrated` map, could add one
-     *      more each); the `uint16` index of {reserveLp} caps it at 65,536 in any case.
+     *      for a reason of its own: storage reads and writes only, no external call, no loop.
      */
     function onEarlyExit(address user) external {
         V3BonusVaultStorage storage $ = _bonusStorage();
@@ -415,12 +413,6 @@ contract V3BonusVault is
             r.amount = 0;
             $.totalReserved -= amount;
             emit BonusForfeited(user, amount);
-        }
-
-        uint256[] storage ids = $.lpTokens[user];
-        for (uint256 i = 0; i < ids.length; ++i) {
-            LpReservation storage lp = $.lpReservations[ids[i]];
-            if (_isActive(lp)) _forfeitLp($, lp, ids[i]);
         }
     }
 
@@ -580,7 +572,8 @@ contract V3BonusVault is
         _setMigrator(migrator_);
     }
 
-    /// @notice Moves the {onEarlyExit} and {reserveStake} caller. Only TOGETHER with the pool's
+    /// @notice Moves the {onEarlyExit} and {reserveStake} caller (and the pool {reserve} credits).
+    ///         Only TOGETHER with the pool's
     ///         own `setBonusVault` (one timelock batch): a pool that still notifies this contract
     ///         while it is no longer the registered pool has every early exit and every direct
     ///         stake with a bonus revert (fail closed), and a new pool without the notification

@@ -8,11 +8,13 @@ import {V3BonusVault} from "../../../contracts/staking-v3/V3BonusVault.sol";
 import {WeightedStakingPoolV3} from "../../../contracts/staking-v3/WeightedStakingPoolV3.sol";
 import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonusEscrowHooks.sol";
 import {MockERC20Permit} from "../../../contracts/lp-staking/mocks/MockERC20Permit.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /**
  * @notice Bounded actor on a {V3BonusVault} whose pool is a real v3 pool: the migrator's two
- *         reserves, a direct `stake` in the pool (its new-stake bonus, route 4), the pool's early
- *         exit (v3 part and active LP parts), the vault's unstake and rebalance (with random value
+ *         reserves (the v3 one credits the pool's rate, 2026-12-10), a direct `stake` in the pool
+ *         (its new-stake bonus, route 4), the pool's early exit (the v3 part only, decision of
+ *         2026-12-10: no LP part), the vault's unstake and rebalance (with random value
  *         ratios), a `hold` step and a directed `claimHeld` step (the vault holds an id for its
  *         user from then on, a mocked `stakerOf`, so the held pay path of `_lpClaimable` is
  *         fuzzed), the permissionless `reconcileLp` (it forfeits an active id the vault does not
@@ -43,7 +45,7 @@ contract V3BonusVaultHandler is Test {
     uint256 public scalingViolations;
     uint256 public shortClaimViolations;
     uint256 public overpayViolations;
-    /// @dev An early exit left an active LP record of the user, or forfeited a non-active one.
+    /// @dev An early exit changed an LP record (decision of 2026-12-10: it touches none).
     uint256 public earlyExitViolations;
     /// @dev A `claimLp` on another wallet's id or on a deleted old id that did not revert with its
     ///      expected error, or that changed state.
@@ -107,7 +109,10 @@ contract V3BonusVaultHandler is Test {
         return users[seed % 3];
     }
 
+    /// @dev The v3 reservation is credited to the real pool's rate (`creditBonus`), which refuses
+    ///      it from the pool's end on; the step stops there.
     function reserve(uint256 seed, uint256 amount, uint256 lockFor) external {
+        if (block.timestamp >= stakePool.endEpoch()) return;
         amount = bound(amount, 1, 1e24);
         lockFor = bound(lockFor, 1, 30 days);
         vm.prank(migrator);
@@ -123,8 +128,6 @@ contract V3BonusVaultHandler is Test {
         ceiling[id] = amount;
     }
 
-    /// @dev Rule of 2026-11-12: the exit forfeits the v3 part (while locked) and every ACTIVE LP
-    ///      record of the user (open, before its unlock); every other record is left as it was.
     /// @dev A direct stake in the real v3 pool, with a voucher from the pool's signer: the
     ///      user's v3 reservation grows by exactly `previewStakeBonus(amount)` (route 4).
     function stake(uint256 seed, uint256 amount) external {
@@ -163,9 +166,10 @@ contract V3BonusVaultHandler is Test {
     }
 
     /// @dev A `withdraw` through the REAL pool before its end, partial or full: the principal back
-    ///      in full, and the bonus vault forfeits (through the pool's `onEarlyExit`) the user's
-    ///      still-locked v3 part and every active LP record, nothing else. "Stake, withdraw part,
-    ///      stake again" is fuzzed through the pool with the `stake` step.
+    ///      less the pool's penalty (50 % falling to 5 % over the window), the pool's bonus of the
+    ///      user to zero, and the bonus vault forfeits (through the pool's `onEarlyExit`) the user's
+    ///      still-locked v3 part and NO LP record (2026-12-10). "Stake, withdraw part, stake again"
+    ///      is fuzzed through the pool with the `stake` step.
     function poolWithdraw(uint256 seed, uint256 amountSeed, bool full) external {
         if (block.timestamp >= stakePool.endEpoch()) return;
         address user = _user(seed);
@@ -182,44 +186,61 @@ contract V3BonusVaultHandler is Test {
             lpBefore[j] = lp;
         }
         uint256 balanceBefore = asset.balanceOf(user);
+        uint256 penalty = _penalty(amount);
         vm.prank(user);
         try stakePool.withdraw(amount) {
             poolWithdraws++;
             if (amount == staked) fullWithdraws++;
             else partialWithdraws++;
             hasWithdrawn[user] = true;
-            if (asset.balanceOf(user) - balanceBefore != amount) poolWithdrawViolations++;
+            if (asset.balanceOf(user) - balanceBefore != amount - penalty) poolWithdrawViolations++;
             if (stakePool.stakes(user) != staked - amount) poolWithdrawViolations++;
+            (, uint256 bonusAfter,,) = stakePool.stakeInfo(user);
+            if (bonusAfter != 0) poolWithdrawViolations++;
             (uint256 v3After,) = book.reservedOf(user);
             bool locked = v3Before != 0 && block.timestamp < v3Unlock;
             if (v3After != (locked ? 0 : v3Before)) poolWithdrawViolations++;
             for (uint256 j = 0; j < ids.length; ++j) {
                 (, uint256 lp,,, bool forfeited) = book.lpReservation(ids[j]);
-                if (wasActive[j] && (!forfeited || lp != 0)) poolWithdrawViolations++;
-                if (!wasActive[j] && lp != lpBefore[j]) poolWithdrawViolations++;
+                if (lp != lpBefore[j] || (forfeited && wasActive[j])) poolWithdrawViolations++;
             }
         } catch {
             poolWithdrawViolations++;
         }
     }
 
+    /// @dev The pool's penalty on `amount` now: 50 % at the activation falling in a straight line
+    ///      to 5 % at the end, zero before the activation.
+    function _penalty(uint256 amount) internal view returns (uint256) {
+        uint256 activation = stakePool.activationEpoch();
+        uint256 end = stakePool.endEpoch();
+        if (block.timestamp < activation || block.timestamp >= end) return 0;
+        uint256 duration = end - activation;
+        return Math.mulDiv(amount, 4500 * (end - block.timestamp) + 500 * duration, duration * 10_000);
+    }
+
+    /// @dev Decision of 2026-12-10: the exit forfeits the v3 part (while locked) and leaves every
+    ///      LP record exactly as it was.
     function earlyExit(uint256 seed) external {
         address user = _user(seed);
         uint256[] memory ids = book.lpTokensOf(user);
-        bool[] memory wasActive = new bool[](ids.length);
-        uint256[] memory amountBefore = new uint256[](ids.length);
+        bytes32[] memory before = new bytes32[](ids.length);
         for (uint256 j = 0; j < ids.length; ++j) {
-            (, uint256 lp, uint64 unlockAt, bool claimed, bool forfeited) = book.lpReservation(ids[j]);
-            wasActive[j] = !claimed && !forfeited && block.timestamp < unlockAt;
-            amountBefore[j] = lp;
+            before[j] = _lpRecord(ids[j]);
         }
+        uint256 lpTotal = book.totalLpReserved();
         vm.prank(pool);
         book.onEarlyExit(user);
+        if (book.totalLpReserved() != lpTotal) earlyExitViolations++;
         for (uint256 j = 0; j < ids.length; ++j) {
-            (, uint256 lp,,, bool forfeited) = book.lpReservation(ids[j]);
-            if (wasActive[j] && (!forfeited || lp != 0)) earlyExitViolations++;
-            if (!wasActive[j] && lp != amountBefore[j]) earlyExitViolations++;
+            if (_lpRecord(ids[j]) != before[j]) earlyExitViolations++;
         }
+    }
+
+    /// @dev One LP record, every field.
+    function _lpRecord(uint256 id) internal view returns (bytes32) {
+        (address u, uint256 lp, uint64 unlockAt, bool claimed, bool forfeited) = book.lpReservation(id);
+        return keccak256(abi.encode(u, lp, unlockAt, claimed, forfeited, book.lpSettled(id)));
     }
 
     function unstake(uint256 idSeed) external {
@@ -524,8 +545,9 @@ contract V3BonusVaultInvariantsTest is StakingV3Harness {
         assertEq(handler.stakeFailures(), 0, "a direct stake in the window reverted");
     }
 
-    /// @dev I9: a withdraw through the real pool returns the principal in full and forfeits
-    ///      exactly the user's locked v3 part and active LP records.
+    /// @dev I9: a withdraw through the real pool returns the principal less the penalty, zeroes
+    ///      the user's bonus in the pool, forfeits exactly the user's locked v3 part, and touches
+    ///      no LP record (2026-12-10).
     function invariant_APoolWithdrawForfeitsExactlyTheRule() public view {
         assertEq(handler.poolWithdrawViolations(), 0);
     }
@@ -546,8 +568,8 @@ contract V3BonusVaultInvariantsTest is StakingV3Harness {
         assertEq(handler.wrongClaimViolations(), 0);
     }
 
-    /// @dev I6: an early exit forfeits every active LP record of the user and touches no other.
-    function invariant_EarlyExitForfeitsExactlyTheActiveLpRecords() public view {
+    /// @dev I6: an early exit touches no LP record (decision of 2026-12-10).
+    function invariant_EarlyExitLeavesEveryLpRecord() public view {
         assertEq(handler.earlyExitViolations(), 0);
     }
 }

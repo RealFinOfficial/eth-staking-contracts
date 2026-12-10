@@ -8,6 +8,7 @@ import {V3BonusVaultAt5b1174c} from "../utils/V3BonusVaultAt5b1174c.sol";
 import {LPProxy} from "../../../contracts/lp-staking/deploy/LPProxy.sol";
 import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonusEscrowHooks.sol";
 import {PositionValue} from "../../../contracts/lp-staking/libraries/PositionValue.sol";
+import {IWeightedStakingPoolV3Bonus} from "../../../contracts/staking-v3/interfaces/IStakingV3.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -20,6 +21,8 @@ import {VmSafe} from "forge-std/Vm.sol";
  *
  *  The book under test has `carol` as its migrator and `poolStub` as its pool, so both callers are
  *  plain pranks; its vault is the real math-rung vault, whose `previewTwap` the scaling reads.
+ *  `poolStub` carries a one-byte STOP code, so the book's `creditBonus` call to it (every
+ *  {V3BonusVault-reserve}, 2026-12-10) succeeds without a pool behind it.
  */
 contract V3BonusVaultTest is StakingV3Harness {
     V3BonusVault internal book;
@@ -36,6 +39,7 @@ contract V3BonusVaultTest is StakingV3Harness {
         _deployStakingV3();
         poolStub = makeAddr("poolStub");
         book = _deployBonusVault(address(asset), carol, poolStub, address(mathVault));
+        vm.etch(poolStub, hex"00");
         vm.warp(1);
         asset.approve(address(book), type(uint256).max);
     }
@@ -249,6 +253,26 @@ contract V3BonusVaultTest is StakingV3Harness {
         assertEq(book.totalReserved(), 3 * BONUS);
     }
 
+    /// @dev Road to Mainnet Staking (2026-12-10): a route reservation is credited into the staking
+    ///      pool's rate in the same call (`creditBonus(user, amount)`), fail closed; the LP part
+    ///      (`reserveLp`) is never credited.
+    function test_Reserve_CreditsTheStakingPool() public {
+        vm.expectCall(poolStub, abi.encodeCall(IWeightedStakingPoolV3Bonus.creditBonus, (alice, BONUS)), 1);
+        _reserve(alice, BONUS);
+        vm.expectCall(poolStub, abi.encodeWithSelector(IWeightedStakingPoolV3Bonus.creditBonus.selector), 0);
+        _reserveLp(ID1, alice, BONUS);
+    }
+
+    function test_Reserve_ARevertingPoolRevertsTheReservation() public {
+        vm.mockCallRevert(
+            poolStub, abi.encodeWithSelector(IWeightedStakingPoolV3Bonus.creditBonus.selector), bytes("no credit")
+        );
+        vm.prank(carol);
+        vm.expectRevert(bytes("no credit"));
+        book.reserve(alice, BONUS, UNLOCK, 1);
+        assertEq(book.totalReserved(), 0);
+    }
+
     function test_ReserveLp_OnePerTokenId() public {
         vm.expectEmit(address(book));
         emit V3BonusVault.LpBonusReserved(ID1, alice, BONUS, UNLOCK);
@@ -275,6 +299,8 @@ contract V3BonusVaultTest is StakingV3Harness {
 
     function test_ReserveStake_HasTheSemanticsOfReserve() public {
         assertEq(book.ROUTE_STAKE(), 4);
+        // The pool credits a direct stake's bonus itself: `reserveStake` never calls back.
+        vm.expectCall(poolStub, abi.encodeCall(IWeightedStakingPoolV3Bonus.creditBonus, (alice, BONUS)), 1);
         vm.startPrank(poolStub);
         vm.expectRevert(V3BonusVault.ZeroAddress.selector);
         book.reserveStake(address(0), BONUS, UNLOCK);
@@ -338,35 +364,31 @@ contract V3BonusVaultTest is StakingV3Harness {
         book.onEarlyExit(alice);
     }
 
-    /// @dev Rule of 2026-11-12: leaving v3 early forfeits the v3 part AND every active LP part of
-    ///      the user (changed from "the LP reservation is untouched"). Another user's record stays.
-    function test_EarlyExit_ForfeitsTheWholeV3ReservationAndEveryActiveLpOne() public {
+    /// @dev Decision of 2026-12-10 (replaces the rule of 2026-11-12): leaving the staking pool
+    ///      early forfeits the WHOLE v3 reservation (the bonus of the stake) and NO LP reservation:
+    ///      the LP part stays with its LP position.
+    function test_EarlyExit_ForfeitsTheWholeV3ReservationAndNoLpOne() public {
         _reserve(alice, BONUS);
         _reserve(alice, BONUS);
         _reserveLp(ID1, alice, BONUS);
         _reserveLp(ID2, alice, 3 * BONUS);
         _reserveLp(ID3, bob, 5 * BONUS);
-        vm.expectEmit(address(book));
-        emit V3BonusVault.BonusForfeited(alice, 2 * BONUS);
-        vm.expectEmit(address(book));
-        emit V3BonusVault.LpBonusForfeited(ID1, alice, BONUS);
-        vm.expectEmit(address(book));
-        emit V3BonusVault.LpBonusForfeited(ID2, alice, 3 * BONUS);
+        vm.recordLogs();
         vm.prank(poolStub);
         book.onEarlyExit(alice);
+        VmSafe.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1, "one event");
+        assertEq(logs[0].topics[0], V3BonusVault.BonusForfeited.selector);
         (uint256 amount,) = book.reservedOf(alice);
         assertEq(amount, 0);
         (, uint256 lp1,,, bool forfeited1) = book.lpReservation(ID1);
         (, uint256 lp2,,, bool forfeited2) = book.lpReservation(ID2);
-        assertEq(lp1, 0);
-        assertEq(lp2, 0);
-        assertTrue(forfeited1);
-        assertTrue(forfeited2);
-        assertEq(book.totalReserved(), 5 * BONUS, "only bob's LP reservation is left");
-        assertEq(book.totalLpReserved(), 5 * BONUS);
-        (, uint256 lp3,,, bool forfeited3) = book.lpReservation(ID3);
-        assertEq(lp3, 5 * BONUS, "another user's record is untouched");
-        assertFalse(forfeited3);
+        assertEq(lp1, BONUS, "the LP part is kept");
+        assertEq(lp2, 3 * BONUS);
+        assertFalse(forfeited1);
+        assertFalse(forfeited2);
+        assertEq(book.totalReserved(), 9 * BONUS, "every LP reservation is left");
+        assertEq(book.totalLpReserved(), 9 * BONUS);
     }
 
     function test_EarlyExit_OnlyAV3PartIsForfeitedAsBefore() public {
@@ -381,67 +403,16 @@ contract V3BonusVaultTest is StakingV3Harness {
         assertEq(book.totalLpReserved(), 0);
     }
 
-    function test_EarlyExit_ForfeitsTheLpPartWithoutAV3Part() public {
+    function test_EarlyExit_LeavesTheLpPartWithoutAV3Part() public {
         _reserveLp(ID1, alice, BONUS);
         vm.recordLogs();
         vm.prank(poolStub);
         book.onEarlyExit(alice);
-        VmSafe.Log[] memory logs = vm.getRecordedLogs();
-        assertEq(logs.length, 1, "no BonusForfeited for a zero v3 part");
-        assertEq(logs[0].topics[0], V3BonusVault.LpBonusForfeited.selector);
+        assertEq(vm.getRecordedLogs().length, 0, "nothing to forfeit");
         (,,,, bool forfeited) = book.lpReservation(ID1);
-        assertTrue(forfeited);
-        assertEq(book.totalReserved(), 0);
-        assertEq(book.totalLpReserved(), 0);
-    }
-
-    function test_EarlyExit_ForfeitsTheLpPartWhenTheV3PartWasAlreadyZeroed() public {
-        _reserve(alice, BONUS);
-        vm.prank(poolStub);
-        book.onEarlyExit(alice); // the v3 part is zeroed by a first exit
-        _reserveLp(ID1, alice, 2 * BONUS);
-        vm.expectEmit(address(book));
-        emit V3BonusVault.LpBonusForfeited(ID1, alice, 2 * BONUS);
-        vm.prank(poolStub);
-        book.onEarlyExit(alice);
-        assertEq(book.totalReserved(), 0);
-        assertEq(book.totalLpReserved(), 0);
-    }
-
-    /// @dev Only ACTIVE LP records are forfeited: a claimed, an already forfeited and an unlocked
-    ///      record are left as they are, so no total drops twice.
-    function test_EarlyExit_SkipsLpRecordsThatAreNotActive() public {
-        uint256 id4 = 104;
-        vm.startPrank(carol);
-        book.reserveLp(ID1, alice, BONUS, UNLOCK / 2); // unlocks earlier, then claimed
-        book.reserveLp(id4, alice, 8 * BONUS, UNLOCK / 2); // unlocks earlier, not claimed
-        vm.stopPrank();
-        _reserveLp(ID2, alice, 2 * BONUS);
-        vm.prank(address(mathVault));
-        book.onUnstake(ID2); // forfeited by the LP vault before the unlock
-        _reserveLp(ID3, alice, 4 * BONUS);
-        vm.warp(UNLOCK / 2);
-        _holdFor(ID1, alice);
-        book.fund(BONUS);
-        vm.prank(alice);
-        book.claimLp(ID1);
-        assertEq(book.totalLpReserved(), 12 * BONUS);
-
-        vm.recordLogs();
-        vm.prank(poolStub);
-        book.onEarlyExit(alice);
-        VmSafe.Log[] memory logs = vm.getRecordedLogs();
-        assertEq(logs.length, 1, "only ID3 is active");
-        assertEq(logs[0].topics[0], V3BonusVault.LpBonusForfeited.selector);
-        assertEq(uint256(logs[0].topics[1]), ID3);
-        (, uint256 lp4,,, bool forfeited4) = book.lpReservation(id4);
-        assertEq(lp4, 8 * BONUS, "an unlocked record is no longer forfeitable");
-        assertFalse(forfeited4);
-        (,,, bool claimed1, bool forfeited1) = book.lpReservation(ID1);
-        assertTrue(claimed1);
-        assertFalse(forfeited1, "a claimed record is never forfeited");
-        assertEq(book.totalLpReserved(), 8 * BONUS);
-        assertEq(book.totalReserved(), 8 * BONUS);
+        assertFalse(forfeited);
+        assertEq(book.totalReserved(), BONUS);
+        assertEq(book.totalLpReserved(), BONUS);
     }
 
     function test_EarlyExit_IsANoOpWithoutReservationOrAfterTheUnlock() public {
@@ -463,56 +434,31 @@ contract V3BonusVaultTest is StakingV3Harness {
         assertEq(book.totalLpReserved(), 2 * BONUS);
     }
 
-    /// @dev A record forfeited by the early exit stays forfeited and harmless: the LP vault's later
-    ///      notifications neither revert nor revive, settle or move it, `reconcileLp` is a no-op,
-    ///      `claim` pays nothing for it, and `totalLpReserved` dropped exactly once.
-    function test_EarlyExit_AForfeitedLpRecordStaysForfeited() public {
+    /// @dev After an early exit from the staking pool the LP record keeps following its position:
+    ///      a re-range moves it, and after the unlock it is paid while the vault holds it.
+    function test_EarlyExit_TheLpRecordKeepsFollowingItsPosition() public {
         _reserve(alice, BONUS);
         _reserveLp(ID1, alice, 2 * BONUS);
-        _reserveLp(ID2, bob, 3 * BONUS);
-        _holdFor(ID1, alice); // still staked in the LP vault by alice
         vm.prank(poolStub);
         book.onEarlyExit(alice);
-        assertEq(book.totalLpReserved(), 3 * BONUS);
-        assertEq(book.totalReserved(), 3 * BONUS);
+        assertEq(book.totalReserved(), 2 * BONUS);
 
-        vm.recordLogs();
-        // Before the unlock: a re-range and an unstake from the LP vault.
-        vm.startPrank(address(mathVault));
+        vm.expectEmit(address(book));
+        emit V3BonusVault.LpBonusMoved(ID1, ID3, alice, 2 * BONUS, 2 * BONUS);
+        vm.prank(address(mathVault));
         book.onRebalance(ID1, ID3, _snap(L), _snap(L));
-        book.onUnstake(ID1);
-        vm.stopPrank();
-        assertFalse(book.reconcileLp(ID1));
-        // After the unlock: the same again.
+        (address moved, uint256 lp,,,) = book.lpReservation(ID3);
+        assertEq(moved, alice);
+        assertEq(lp, 2 * BONUS);
+
+        _holdFor(ID3, alice);
+        book.fund(2 * BONUS);
         vm.warp(UNLOCK);
-        vm.startPrank(address(mathVault));
-        book.onRebalance(ID1, ID3, _snap(L), _snap(L));
-        book.onUnstake(ID1);
-        vm.stopPrank();
-        assertFalse(book.reconcileLp(ID1));
-        assertEq(vm.getRecordedLogs().length, 0, "no event: nothing moved, settled or forfeited again");
-
-        (address user, uint256 lp,, bool claimed, bool forfeited) = book.lpReservation(ID1);
-        assertEq(user, alice);
-        assertEq(lp, 0);
-        assertFalse(claimed);
-        assertTrue(forfeited);
-        assertFalse(book.lpSettled(ID1));
-        (address moved,,,,) = book.lpReservation(ID3);
-        assertEq(moved, address(0), "nothing moved to the new id");
-        uint256[] memory ids = book.lpTokensOf(alice);
-        assertEq(ids[0], ID1, "the list entry is not rewritten");
-        assertEq(book.totalLpReserved(), 3 * BONUS, "dropped exactly once");
-        assertEq(book.totalReserved(), 3 * BONUS);
-
-        book.fund(10 * BONUS);
-        assertEq(book.claimable(alice), 0);
+        assertEq(book.claimable(alice), 2 * BONUS, "only the LP part: the v3 part was forfeited");
         vm.prank(alice);
-        vm.expectRevert(V3BonusVault.NothingToClaim.selector);
-        book.claim();
-        vm.prank(alice);
-        vm.expectRevert(V3BonusVault.NothingToClaim.selector);
-        book.claimLp(ID1);
+        assertEq(book.claim(), 2 * BONUS);
+        assertEq(book.totalReserved(), 0);
+        assertEq(book.totalLpReserved(), 0);
     }
 
     /// @dev The reverse stays as it was: an LP unstake before the end forfeits only that LP part,
@@ -1111,30 +1057,30 @@ contract V3BonusVaultTest is StakingV3Harness {
         assertEq(ids.length, 1);
         assertEq(ids[0], ID2);
 
-        // The new rule on old state: alice's early exit forfeits both parts.
-        vm.expectEmit(address(b));
-        emit V3BonusVault.BonusForfeited(alice, BONUS);
-        vm.expectEmit(address(b));
-        emit V3BonusVault.LpBonusForfeited(ID1, alice, 2 * BONUS);
+        // The new rule on old state: alice's early exit forfeits the v3 part only.
+        vm.recordLogs();
         vm.prank(poolStub);
         b.onEarlyExit(alice);
-        assertEq(b.totalReserved(), 7 * BONUS);
-        assertEq(b.totalLpReserved(), 4 * BONUS);
+        VmSafe.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].topics[0], V3BonusVault.BonusForfeited.selector);
+        assertEq(b.totalReserved(), 9 * BONUS);
+        assertEq(b.totalLpReserved(), 6 * BONUS);
 
-        // The part claims on old state: bob's two parts pay after the unlock.
+        // The part claims on old state: bob's two parts and alice's LP part pay after the unlock.
         _holdFor(ID2, bob);
+        _holdFor(ID1, alice);
         asset.approve(address(b), type(uint256).max);
-        b.fund(7 * BONUS);
+        b.fund(9 * BONUS);
         vm.warp(UNLOCK);
         vm.prank(bob);
         assertEq(b.claimV3(), 3 * BONUS);
         vm.prank(bob);
         assertEq(b.claimLp(ID2), 4 * BONUS);
+        vm.prank(alice);
+        assertEq(b.claim(), 2 * BONUS);
         assertEq(b.totalReserved(), 0);
         assertEq(b.totalLpReserved(), 0);
-        vm.prank(alice);
-        vm.expectRevert(V3BonusVault.NothingToClaim.selector);
-        b.claim();
     }
 
     // ──────────────────────── recoverSurplus ───────────────────

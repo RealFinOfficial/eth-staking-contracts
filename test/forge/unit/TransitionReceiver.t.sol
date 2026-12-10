@@ -466,9 +466,10 @@ contract TransitionReceiverTest is TransitionHarness {
         assertGt(r.staked, 0);
 
         uint256 a0 = asset.balanceOf(alice);
+        uint256 penalty = poolV3.getCurrentPenalty(alice);
         vm.prank(alice);
         poolV3.withdraw(r.staked);
-        assertEq(asset.balanceOf(alice), a0 + r.staked, "the Testnet Staking principal back in full");
+        assertEq(asset.balanceOf(alice), a0 + r.staked - penalty, "the principal back less the early-exit penalty");
         assertEq(poolV3.stakes(alice), 0);
 
         vm.prank(alice);
