@@ -288,9 +288,17 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   `recoverExcessRewards` / `setSigner` / `setMigrator` / `setBonusVault` / `recoverERC20` (owner;
   never the reward token), renounce disabled. The stack #6 layout's reward fields are written again
   under their old names; `StakeInfo.weight` holds the bonus (the upgrade validator does not read a
-  rename annotation on a struct member); `penaltyReceiver` is appended. Deployed FRESH: a proxy
-  upgraded with stakes in it would not have them in its totals. The reward pool goes in through a
-  timelock batch (`scripts/v3-add-rewards-batch.js`: approve + `addRewards`).
+  rename annotation on a struct member); `penaltyReceiver` and `rewardTarget` are appended. Deployed
+  FRESH (new proxies only, see below). THE REWARD TARGET (the owner's rule of 2026-12-10): the USDC
+  is paid only when the pool holds its FULL target (`rewardTarget`, 75,000 USDC on mainnet,
+  `V3_REWARD_TARGET`); `addRewards` fills it in any number of parts, before or after the end, never
+  above it (`RewardTargetExceeded`). After the end `unstake()` ALWAYS returns the principal and pays
+  the reward only once `rewardsFunded()`; otherwise the wallet keeps its final weight as its claim
+  and takes the USDC later with `claimReward()` (`RewardsNotFunded` before the target). A wallet is
+  paid once (its weight is cleared, the denominator never shrinks). `emergencyUnstake()` keeps the
+  claim too. The reward pool goes in through a timelock batch (`scripts/v3-add-rewards-batch.js`:
+  approve + `addRewards`, at most what is missing to the target; `lp-timelock.js` accepts an
+  `approve` only directly before `addRewards` on the staking contract recorded for the chain).
   - **The 30-day bonus rule (2026-11-17).** Every way into v3.0 (direct stake, "stake more", and
     the three migrator routes, both parts of `moveToLp` included) reserves its FULL rate, never
     scaled by time, only while `block.timestamp < pool.bonusCutoff()` = `endEpoch - 29 days` (30
@@ -300,10 +308,14 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
     `bonusCutoff()` from the pool (`IWeightedStakingPoolV3Migration`). It replaces the 2026-11-12
     day scale and its "nothing in the last 24 hours" rule. The ApeBonds `BonusEscrow` is a
     different programme and is untouched.
-  - **Upgrade both in ONE timelock batch, pool first, migrator second.** A new migrator on an old
-    pool reverts every route, because the old pool has no `bonusCutoff()`. A new pool with the old
-    migrator is the opposite risk: the old migrator still reserves the full route bonuses after the
-    cutoff.
+  - **Road to Mainnet Staking is deployed on NEW proxies only (review fix of 2026-12-10).** The
+    staking contract is never upgraded into the reward revision in place: a proxy upgraded while it
+    holds stakes locks its exits (no reward totals, a zero penalty duration, no reward token).
+    `deploy-staking-v3.js` reuses a recorded staking contract only when it already answers
+    `rewardToken()`, `penaltyReceiver()` and `rewardTarget()` with this run's values, and
+    `deploy-implementation.js` refuses the staking contract kind when the proxy is not on the reward
+    revision or holds stakes (`totalStaked() > 0`). The old rule of 2026-11-17 ("upgrade pool and
+    migrator in one batch, pool first") applied to the minimal pool and no longer describes a roll-out.
 - **`V3BonusVault.sol`** — the bonus book: `reserve(user, amount, unlockAt, route)` (migrator
   only; since 2026-12-10 it also calls `pool.creditBonus(user, amount)`, fail closed) and
   `reserveLp(tokenId, user, amount, unlockAt)` (migrator only, never credited), `onEarlyExit(user)`
@@ -352,6 +364,15 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   (the migrator would not fit EIP-170 otherwise); shared code in `StakingMigratorBase.sol`. Since
   2026-12-10 `_useDelivery` passes the voucher's checked `burnTime` to `pool.recordBurnTime`, so a
   delivery is weighted from the burn; the migrator itself is unchanged (runtime 24,256 bytes).
+  THE TOP-UP (accepted 2026-12-10): inside a move with option 1 or option 2 a staker may add more
+  USDC and $ASSET; the backend raises the delivery voucher's signed limits (`assetLimit`,
+  `usdcLimit`, within `eligiblePrincipal` / `eligibleReward`), no new voucher field. Option 1 needed
+  no change. Option 2 (`moveToLpFor`): the FIRST delivery is unchanged (USDC exactly `usdcLimit` =
+  the reward, the one position); a LATER delivery may now carry USDC: the compound pause, the TWAP
+  guard and the swap floor of `compoundFor`, the bought and delivered $ASSET staked, `lpBps` on
+  `assetAmount + min(bought, usdcInAsset(usdc))` before the cutoff. `TransitionReceiver` offers USDC
+  to option 2 also after its position; option 3 never. `UsdcNotAccepted` stays declared in
+  `StakingMigratorBase` (unchanged by rule), no longer raised.
   Deploy or upgrade the pool, the bonus vault and the migrator (its module) TOGETHER: a new vault
   on an old pool reverts every route reservation, a new module on an old pool every delivery.
 

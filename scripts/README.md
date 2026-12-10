@@ -896,12 +896,28 @@ below). Forfeited amounts stay in the vault as surplus
   activationEpoch))` when positive (`WeightBackdated(user, amount, burnTime, weight)`). A direct
   `stake` and the migrator's direct routes have no burn time.
 - The reward pool is the reward token (USDC) the owner sends in with `addRewards(amount)`: the
-  owner is the timelock, so it goes through a batch, see "Funding the reward pool" below. After
-  the end `unstake()` pays the whole principal and `totalRewards x walletWeight /
-  totalEffectiveWeight` (rounded down), and needs `totalRewards > 0` ("Rewards not funded").
-  `emergencyUnstake()` pays the principal only and forfeits nothing: its share stays in the
-  denominator and is never paid. `recoverExcessRewards()` (owner, after the end) moves what is not
-  owed any more.
+  owner is the timelock, so it goes through a batch, see "Funding the reward pool" below.
+- THE REWARD TARGET (the owner's rule of 2026-12-10). The USDC is paid out only when the reward
+  pool holds its FULL target, `rewardTarget()` (75,000 USDC on mainnet, `V3_REWARD_TARGET`).
+  `addRewards` fills it in any number of parts, before or after the end, and never above it
+  (`RewardTargetExceeded(newTotal, rewardTarget)`). While the pool holds less (1 USDC, or 74,999
+  USDC), a staker can take the principal after the end, but no USDC is paid to anyone. The USDC is
+  locked, not lost: once the pool reaches the target (`rewardsFunded()`), every wallet gets the share
+  of its weight, `totalRewards x walletWeight / totalEffectiveWeight` (rounded down), also a wallet
+  that already took its principal.
+  - After the end `unstake()` ALWAYS returns the whole principal. When the pool is funded it also
+    pays the wallet's reward in the same call; when it is not, the wallet keeps its final weight as
+    its claim (`Unstaked` reports a reward of 0).
+  - `claimReward()` (after the end, `RewardsNotFunded(totalRewards, rewardTarget)` before the
+    target) pays the caller's share, whether its principal is still staked or already taken
+    (`RewardClaimed(user, reward, userWeight, totalEffectiveWeight)`); a wallet still staked then
+    gets only its principal from `unstake()`.
+  - A wallet is paid once: its weight is cleared, while the denominator never shrinks, so every
+    wallet gets the same share in any order. `emergencyUnstake()` returns the principal only and
+    keeps the claim, like `unstake()` on a pool that is not funded yet.
+  - `recoverExcessRewards()` (owner, after the end) moves only what is above `totalRewards -
+    totalRewardsClaimed`, funded or not (the whole balance only when no wallet has any weight);
+    the rounding units stay counted as owed. `recoverERC20` never moves the reward token.
 - Leaving before the end, `withdraw(amount)`: from `activationEpoch` on, a penalty on the withdrawn
   $ASSET, 50 % at the activation falling in a straight line to 5 % at the end
   (`amount x (4,500 x remaining + 500 x duration) / (duration x 10,000)`), goes to
@@ -916,9 +932,14 @@ below). Forfeited amounts stay in the vault as surplus
 - Worked example (75,000 USDC, 90 days): X moves 100 with a 10 % option on day 0 (rate 110), Y
   stakes 100 directly on day 0 (5 %, rate 105), Z stakes 100 on day 61 (the cutoff, no bonus, 29
   days). Weights 9,900 / 9,450 / 2,900, total 22,250; rewards 33,370.79 / 31,853.93 / 9,775.28 USDC.
-- The pool is deployed FRESH for Road to Mainnet Staking. Its storage keeps the stack #6 layout and
-  passes the upgrade validator, but a proxy upgraded to this code while it holds stakes would not
-  have those stakes in its new totals (and would have no reward token and no penalty receiver).
+- NEW PROXIES ONLY (review fix of 2026-12-10). The pool is deployed FRESH for Road to Mainnet
+  Staking and is never upgraded into the reward revision in place. Its storage keeps the stack #6
+  layout and passes the upgrade validator, but a proxy upgraded while it holds stakes locks its
+  exits (no reward totals, a zero penalty duration, no reward token, no reward target). The tooling
+  refuses the mistake: `deploy-staking-v3.js` reuses a recorded staking contract only when it answers
+  `rewardToken()`, `penaltyReceiver()` and `rewardTarget()` with this run's values (it stops before
+  printing anything otherwise), and `deploy-implementation.js` refuses `IMPL_TARGET=WeightedStakingPoolV3`
+  when the proxy is not on the reward revision or holds stakes.
 - Deploy or upgrade the pool and the bonus vault TOGETHER: a new bonus vault on an old pool reverts
   every route reservation (no `creditBonus`), a new pool on an old bonus vault leaves route bonuses
   out of the rate. A new delivery module needs the new pool too (`recordBurnTime`).
@@ -994,13 +1015,14 @@ a settled record is never touched. `totalLpReserved()` therefore does not stay i
 | `creditBonus(user, amount)` | the `bonusVault()` only, before `endEpoch` | adds `amount` to `user`'s bonus in the rate (`BonusCredited`), weighted from the burn when a burn time is recorded (`NotBonusVault(caller, bonusVault)` otherwise) |
 | `recordBurnTime(holder, burnTime)` | the `migrator()` only | records the burn time of `holder` for this transaction (transient storage) |
 | `withdraw(amount)` | a staker, before `endEpoch` | the penalty to `penaltyReceiver()` and the rest to the staker, the weight of the amount and of the bonus forfeited (both from the activation on), the bonus to 0, and `bonusVault().onEarlyExit(user)` forfeits the reservation of the stake (fail closed, also before the activation); no LP reservation is touched |
-| `unstake()` | a staker, from `endEpoch`, once `totalRewards > 0` | the whole principal and the reward (`Unstaked`); returns the reward |
-| `emergencyUnstake()` | a staker, from `endEpoch` | the whole principal, no reward, no forfeiture (`EmergencyUnstaked`) |
-| `addRewards(amount)`, `recoverExcessRewards()` | the owner (the timelock) | the reward pool in, from the caller (`RewardsAdded`); after the end, the reward token not owed any more out |
+| `unstake()` | a staker, from `endEpoch` | the whole principal, always; the reward too once `rewardsFunded()` (`Unstaked`, reward 0 otherwise, the claim kept); returns the reward |
+| `claimReward()` | a wallet with a claim, from `endEpoch`, once `rewardsFunded()` | the wallet's share, once (`RewardClaimed`); returns it |
+| `emergencyUnstake()` | a staker, from `endEpoch` | the whole principal, no reward, no forfeiture, the claim kept (`EmergencyUnstaked`) |
+| `addRewards(amount)`, `recoverExcessRewards()` | the owner (the timelock) | the reward pool in, from the caller, up to `rewardTarget()` (`RewardsAdded`); after the end, the reward token above what is still owed out |
 | `setSigner`, `setMigrator`, `setBonusVault`, `recoverERC20`, `upgradeToAndCall`, `transferOwnership` | the owner (the timelock) | `renounceOwnership` reverts. `setBonusVault`: before `endEpoch` a linked vault can be neither unlinked nor replaced (`BonusVaultLocked(current, endEpoch)`); linking from zero is always allowed. `recoverERC20`: never the reward token ("Cannot recover reward token"); of $ASSET only `balanceOf(pool) - totalStaked` (`SurplusExceeded(requested, available)` above it); any other token in full |
 
 Views: `stakingToken()`, `rewardToken()`, `activationEpoch()`, `endEpoch()`, `poolDuration()`,
-`penaltyReceiver()`, `signer()`, `migrator()`, `bonusVault()`, `totalStaked()`,
+`penaltyReceiver()`, `rewardTarget()`, `rewardsFunded()`, `signer()`, `migrator()`, `bonusVault()`, `totalStaked()`,
 `totalWeightedStaked()`, `totalAccumulatedWeight()`, `totalForfeitedWeight()`,
 `globalLastUpdateTime()`, `totalRewards()`, `totalRewardsClaimed()`, `totalPenalized()`,
 `stakes(user)` (the principal, one word), `stakeInfo(user)`, `claimedRewards(user)`, `nonces(user)`,
@@ -1009,7 +1031,8 @@ Views: `stakingToken()`, `rewardToken()`, `activationEpoch()`, `endEpoch()`, `po
 `STAKE_VOUCHER_TYPEHASH()`, `STAKE_BONUS_BPS()`, `BONUS_MIN_DAYS_LEFT()`, `MAX_PENALTY_BPS()`,
 `MIN_PENALTY_BPS()`, `BPS_DENOMINATOR()`, `bonusCutoff()`, `previewStakeBonus(amount)`.
 Events: `PoolInitialized(stakingToken, activationEpoch, endEpoch, signer)`,
-`RewardTermsInitialized(rewardToken, penaltyReceiver, maxPenaltyBps, minPenaltyBps, bpsDenominator)`,
+`RewardTermsInitialized(rewardToken, penaltyReceiver, rewardTarget, maxPenaltyBps, minPenaltyBps,
+bpsDenominator)`, `RewardClaimed(user, reward, userWeight, totalEffectiveWeight)`,
 `Staked(user, amount)`, `StakedFor(user, by, amount)`, `BonusCredited(user, amount)`,
 `WeightBackdated(user, amount, burnTime, weight)`, `Withdrawn(user, amount, forfeitedWeight, penalty)`,
 `Unstaked(user, amount, reward, claimedRewards, userWeight, totalEffectiveWeight)`,
@@ -1023,8 +1046,10 @@ usdcIn, assetBought, staked, bonus)`, `MovedToLp(user, tokenId, usdcIn, assetToL
 lpBonus, v3Bonus)` (+ `UsdcRefunded(user, amount)` for the USDC the position did not take),
 `ClaimRestaked(user, principal, bonus)`. Storage: the stack #6 layout, the reward and weight fields
 written again under their old names, `StakeInfo.weight` holding the bonus (old member name kept: the
-upgrade validator does not read a rename annotation on a struct member), `penaltyReceiver` appended
-(audit notes item 19).
+upgrade validator does not read a rename annotation on a struct member), `penaltyReceiver` and
+`rewardTarget` appended (audit notes item 19). Errors: `NotMigrator`, `NotBonusVault`,
+`RenounceDisabled`, `BonusVaultLocked`, `SurplusExceeded`, `RewardTargetExceeded(newTotal,
+rewardTarget)`, `RewardsNotFunded(totalRewards, rewardTarget)`.
 
 The LP vault refuses to unlink or replace the listener while its `totalLpReserved()` is above zero
 (`ListenerHasReservations`); the v3-pool reservations do not hold the link. It also refuses a
@@ -1040,9 +1065,10 @@ refuses `setVault` while `totalLpReserved()` is above zero (`LpReservationsOutst
 ### Deploying (`scripts/deploy-staking-v3.js`)
 
 Road to Mainnet Staking (2026-12-10): the pool's initializer takes the reward token and the penalty
-receiver, `initialize(owner, $ASSET, rewardToken, activation, end, stakeSigner, penaltyReceiver)`
-(`V3_REWARD_TOKEN`, default `V3_USDC`; `V3_PENALTY_RECEIVER`, required; both recorded in
-deployments.json). The reward pool is funded after the batch (below). The new-stake bonus
+receiver and the reward target, `initialize(owner, $ASSET, rewardToken, activation, end,
+stakeSigner, penaltyReceiver, rewardTarget)` (`V3_REWARD_TOKEN`, default `V3_USDC`;
+`V3_PENALTY_RECEIVER`, required; `V3_REWARD_TARGET`, required, in whole tokens of the reward token,
+converted with its decimals read on chain; all recorded in deployments.json). The reward pool is funded after the batch (below). The new-stake bonus
 (2026-11-12) needs no change to the script: the bonus vault's initializer
 already records the pool as its `pool()`, and the pool's existing `setBonusVault` link is the one
 `stake` calls. The bonus vault's initializer takes no cap since 2026-11-12 (`initialize(owner,
@@ -1056,7 +1082,7 @@ IMPL_TARGET=LPStakingVault npx hardhat run scripts/deploy-implementation.js --ne
 
 # 1. the three proxies, the direct wiring, the nominations and the timelock batch file
 V3_ACTIVATION_EPOCH=<unix> V3_END_EPOCH=<unix> V3_STAKE_SIGNER=0xBackendKey \
-  V3_PENALTY_RECEIVER=0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a \
+  V3_PENALTY_RECEIVER=0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a V3_REWARD_TARGET=75000 \
   V3_VAULT_IMPLEMENTATION=0xNewVaultImpl \
   npx hardhat run scripts/deploy-staking-v3.js --network sepolia
 
@@ -1091,6 +1117,7 @@ on mainnet.
 | `V3_STAKE_SIGNER` | the v3 pool's `StakeVoucher` signer (a direct `stake`) | required |
 | `V3_PENALTY_RECEIVER` | the receiver of the early-withdrawal penalty, in $ASSET | required |
 | `V3_REWARD_TOKEN` | the reward pool's token (must not be `V3_ASSET`) | `V3_USDC` |
+| `V3_REWARD_TARGET` | the full reward pool in whole tokens (75000 on mainnet); no USDC is paid before it is reached | required |
 | `V3_MIGRATOR_SIGNER` | the `TransitionVoucher` signer | `V3_STAKE_SIGNER` |
 | `V3_ASSET`, `V3_USDC` | the two tokens | the `LPZapper` entry's `asset`, `usdc` |
 | `V3_LP_VAULT`, `V3_TIMELOCK` | the vault and the owner | the registry entries |
@@ -1102,11 +1129,17 @@ on mainnet.
 
 **Funding the reward pool (`scripts/v3-add-rewards-batch.js`, 2026-12-10).** `addRewards(amount)`
 is owner-only and pulls the reward token FROM ITS CALLER, so the timelock itself holds the USDC and
-approves the pool. The script never sends a transaction: it reads the pool's owner (the timelock)
-and reward token, warns when the timelock holds less than the amount, and writes a two-call batch,
-`<rewardToken>.approve(pool, amount)` then `WeightedStakingPoolV3.addRewards(amount)`. Send the USDC
-to the timelock first (a plain transfer), then schedule and execute the batch. `addRewards` adds
-up; a second funding of the same amount needs another `TIMELOCK_SALT_TAG`.
+approves the pool. The script never sends a transaction. It stops when the pool's `owner()` is not
+the chain's recorded `TimelockController` (or `V3_TIMELOCK`) or when an ownership handover is
+pending; it prints the reward target, the funded total and what is still missing, refuses an amount
+above what is missing (the pool would revert `RewardTargetExceeded`), warns when the timelock holds
+less than the amount or when the target is still not reached after the batch, and writes a two-call
+batch, `<rewardToken>.approve(pool, amount)` then `WeightedStakingPoolV3.addRewards(amount)`. Send
+the USDC to the timelock first (a plain transfer), then schedule and execute the batch. The pool
+may be funded in parts, before or after the end; a second part of the same amount needs another
+`TIMELOCK_SALT_TAG`. `lp-timelock.js` accepts an `approve` ONLY directly before `addRewards` on its
+spender with the same amount, and from a batch file only on the reward token of the staking contract
+recorded for the chain, with that contract as spender.
 
 ```bash
 V3_REWARD_AMOUNT=75000 [V3_POOL=0xPool] [V3_BATCH_FILE=<file>] \
@@ -1124,7 +1157,8 @@ the bonus vault,
 `setRates` on the migrator, `upgradeToAndCall`, `transferOwnership`, `acceptOwnership`, and
 `setBonusListener` and `setBonusHookGas` on the vault). The migrator's `setSigner`, `setTwapParams`, `pauseCompound` and
 `unpauseCompound` are operator / guardian tier and are sent directly. `deploy-implementation.js`
-knows the three kinds (the migrator's constructor arguments are read back from `lpVault()`,
+refuses the staking contract kind unless the proxy is already on the reward revision and holds no
+stake (new proxies only, above), and knows the three kinds (the migrator's constructor arguments are read back from `lpVault()`,
 `usdc()`, `asset()`), and `validate-upgrade-safety.js` checks all three (their layout half only
 where the registry records them).
 
@@ -1141,6 +1175,22 @@ instead (deploy the implementation first with `IMPL_TARGET=StakingMigrator
 deploy-implementation.js`). Registry kind `TransitionReceiver` (`address`, `implementation`,
 `deliverer`, `holderInitCodeHash`, `block`). The receiver's `setDeliverer`, `setHolderRelease` and
 `release` are the LP vault operator's, sent directly; the migrator's `setSwapLimitBps` too.
+
+**The top-up inside the move (accepted 2026-12-10).** In a move with option 1 (Compound) or option
+2 (Join LP and compound) a staker may add more USDC and more $ASSET. The contracts accept exactly
+what the signed delivery voucher allows: the backend raises the cumulative limits `assetLimit` and
+`usdcLimit` (and the eligible amounts they must stay within) by the top-up; there is no new voucher
+field and no change in `StakingMigrator`, `StakingMigratorBase` or the vouchers' type hashes.
+Option 1 needs no change (a delivery swaps all its USDC and stakes all its $ASSET at 10 %). Option
+2: the FIRST delivery is unchanged (USDC exactly the voucher's `usdcLimit`, which the backend sets to
+the reward, builds the one position). A LATER option-2 delivery may now carry USDC (it reverted
+`UsdcNotAccepted` before; the error stays declared, never raised): the compound pause and the TWAP
+guard apply, the USDC is swapped with the floor of option 1 (`max(minAssetOut, usdcInAsset(usdc) x
+(10,000 - swapLimitBps) / 10,000)`), the bought and the delivered $ASSET are staked, and `lpBps`
+(10 %) of `assetAmount + min(bought, usdcInAsset(usdc))` is reserved when the voucher's burn time is
+before the cutoff, weighted from that time. The receiver offers USDC to option 2 also after its
+position exists; option 3 never gets USDC. `TransitionDelivered` and `Delivered` carry the USDC, the
+bought and the staked figures of each part.
 
 **The holder release switch (2026-11-23).** `TransitionReceiver.release(holder, route)` by the holder
 itself passes only while `holderReleaseOpen()` is true, otherwise it reverts `HolderReleaseClosed()`.

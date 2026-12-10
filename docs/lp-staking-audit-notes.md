@@ -1848,27 +1848,45 @@ time, and a penalty for leaving early. NO multiplier and no signed weight came b
   accumulated weight, added to `totalForfeitedWeight`. Always: the wallet's bonus becomes 0 and
   `onEarlyExit` (fail closed) forfeits the locked v3 reservation. `onEarlyExit` LOST its loop over
   `lpTokens[user]`: an LP reservation is forfeited only by its own LP unstake before the unlock.
-- **After the end.** `unstake()` pays the principal and `mulDiv(totalRewards, userWeight,
-  totalEffectiveWeight)` (rounded down) and needs `totalRewards > 0`. The denominator does not move
-  after the end (the clock is clamped and an unstake does not forfeit), so the paid rewards never
-  exceed `totalRewards` (invariant P3); rounding leaves at most one unit per wallet.
-  `emergencyUnstake()` pays the principal only and forfeits nothing: its share stays unpaid and
-  `recoverExcessRewards()` (owner, after the end) returns it. `recoverERC20` now refuses the reward
-  token.
+- **After the end, and the reward target (the owner's rule of 2026-12-10, it replaced an earlier
+  review fix that allowed only one funding after the end).** The USDC is paid only once the pool
+  holds its FULL target (`rewardTarget`, appended storage, an initializer argument above zero;
+  75,000 USDC on mainnet). `addRewards` fills it in parts, before or after the end, never above it
+  (`RewardTargetExceeded`). `unstake()` ALWAYS returns the principal; it also pays
+  `mulDiv(totalRewards, userWeight, totalEffectiveWeight)` (rounded down) once `rewardsFunded()`,
+  otherwise the wallet keeps its final weight as its claim. `claimReward()` pays a kept claim once
+  the pool is funded (`RewardsNotFunded` before), staked or not. A wallet is paid once: its weight is
+  cleared; the denominator does not move after the end (the clock is clamped and no exit after the
+  end forfeits), so every wallet gets the same share in any order, a late part of the funding cannot
+  be split unfairly, and the paid rewards never exceed `totalRewards` (invariant P3). Rounding leaves
+  at most one unit per wallet, which stays counted as owed. `emergencyUnstake()` pays the principal
+  only, forfeits nothing and keeps the claim. `recoverExcessRewards()` (owner, after the end) moves
+  only what is above `totalRewards - totalRewardsClaimed` (the whole balance only when no wallet has
+  any weight). `recoverERC20` refuses the reward token.
 - **Funding.** `addRewards(amount)` (owner = timelock) pulls from its caller: the timelock holds the
-  USDC and approves the pool in the same batch (`scripts/v3-add-rewards-batch.js`;
-  `lp-timelock.js` gained the owner-tier entries `addRewards`, `recoverExcessRewards` and the reward
-  token's `approve`).
+  USDC and approves the pool in the same batch (`scripts/v3-add-rewards-batch.js`, which checks that
+  the pool's owner is the recorded timelock with no pending handover and refuses an amount above
+  what is missing to the target). `lp-timelock.js` gained the owner-tier entries `addRewards`,
+  `recoverExcessRewards` and the reward token's `approve`, the last one restricted: only directly
+  before `addRewards` on its spender with the same amount, and from a batch file only on the
+  recorded reward token with the recorded staking contract as spender.
 - **Storage.** The reward and weight fields of the stack #6 layout are written again under their old
   names. `StakeInfo.weight` HOLDS THE BONUS: the brief asked for a rename with
   `@custom:oz-renamed-from weight`, but the upgrades validator (upgrades-core) does not read that
   annotation on a member of a struct inside a mapping, so a renamed member fails the layout check
   against the recorded Fuji layout; the old name is kept and the views call it `bonus`.
-  `penaltyReceiver` is appended at the end of the namespace. The accounting is correct only on a
-  proxy that held no stake when this code was installed: the campaign is deployed on FRESH
-  proxies. A proxy upgraded with stakes would not have them in `totalWeightedStaked`, would have no
-  reward token and no penalty receiver (a minimal-pool proxy) or values in the db26a15 multiplier
-  units (stack #6).
+  `penaltyReceiver` and then `rewardTarget` are appended at the end of the namespace. NEW PROXIES
+  ONLY (both reviews of 2026-12-10, confirmed by a test): a proxy upgraded to this code while it
+  holds stakes locks its exits. On a minimal-pool proxy `totalWeightedStaked` and `poolDuration`
+  are zero and the reward token is the zero address, so `withdraw` underflows or divides by zero
+  and `unstake` / `emergencyUnstake` underflow; on the db26a15 proxy the penalty goes to address
+  zero and the target reads zero. The contract is not changed for this (no reinitializer, decided);
+  the tooling refuses the mistake: `deploy-staking-v3.js` reuses a recorded staking contract only
+  when it answers `rewardToken()`, `penaltyReceiver()` and `rewardTarget()` with the run's values,
+  and `deploy-implementation.js` refuses the staking contract kind unless the proxy is already on
+  the reward revision and holds no stake. Tests: `test_Storage_AnInPlaceUpgradeOf*` in
+  `WeightedStakingPoolV3.t.sol`; `fork/TransitionUpgradeFork.t.sol` shows a delivery into the old
+  live pool reverting and rolls the campaign out on new proxies beside the live LP vault.
 - **Upgrade order.** The pool, the bonus vault and the migrator's delivery module go together: a
   new vault on an old pool reverts every route reservation (no `creditBonus`), a new pool on an old
   vault leaves route bonuses out of the rate, a new module on an old pool reverts every delivery (no
@@ -1883,9 +1901,32 @@ time, and a penalty for leaving early. NO multiplier and no signed weight came b
   (I6 now: an early exit touches no LP record; I9 with the penalty),
   `invariant/WeightedStakingPoolV3Invariants.t.sol` (P1 the rates sum to `totalWeightedStaked`, P2
   the pool bonus is the locked reservation, P3 paid rewards never exceed `totalRewards`, P4 the
-  weights sum to the effective total, P5 the pool holds exactly `totalStaked`),
+  weights plus the paid weights sum to the effective total, P5 the pool holds exactly
+  `totalStaked`, P6 no USDC leaves to a staker before the target, P7 once funded the claimable plus
+  the paid is the whole pool up to one unit per wallet),
   `test/lp-staking/StakingV3UpgradeLayout.test.js` (the pool and the vault against every recorded
   layout), `fork/TransitionUpgradeFork.t.sol` and the Sepolia fork suite.
+
+### The top-up inside the move (accepted 2026-12-10)
+
+Inside a move with option 1 (Compound) or option 2 (Join LP and compound) a staker may add USDC and
+$ASSET. What the contracts accept comes ONLY from the signed delivery voucher: the backend raises
+the cumulative limits (`assetLimit`, `usdcLimit`, each within its eligible amount) by the top-up.
+No voucher field, no type hash, `StakingMigratorBase.sol` and `StakingMigrator.sol` are unchanged
+(the migrator's runtime is still 24,256 bytes; its creation code, which contains the delivery
+module, is 44,435 bytes). Option 1 needed no change. Option 2, `StakingMigratorDeliveries.moveToLpFor`:
+the first delivery is unchanged (the USDC must equal `usdcLimit`, the reward, and builds the one
+position); a later delivery may carry USDC: the compound pause and the TWAP guard, the swap with the
+floor of `compoundFor`, the bought and delivered $ASSET staked, `lpBps` on `assetAmount +
+min(bought, usdcInAsset(usdc))` before the cutoff, credited into the staking contract and weighted
+from the voucher's burn time. A later delivery with neither token reverts `ZeroAmount`; the USDC
+total stays bounded by `usdcLimit` (`RewardExceedsEligible`). `UsdcNotAccepted` stays declared in
+`StakingMigratorBase` (that file may not change) and is no longer raised.
+`TransitionReceiver._deliverable` offers USDC to option 2 also after its position; option 3 never.
+Tests: `test_TopUp_*` in `MigratorDelivery.t.sol`, `testFuzz_TopUp_*` in `TransitionFuzz.t.sol`,
+`invariant_ThePoolBonusIsTheVaultReservation` in `TransitionInvariants.t.sol`, the USDC top-up on
+the real Fuji pool in `fork/TransitionFujiFork.t.sol`,
+`test_Deliver_RouteTwoHandsUsdcAlsoAfterThePositionExists` in `TransitionReceiver.t.sol`.
 
 ## 20. Glamsterdam: fixed hook stipends (found and fixed 2026-11-09)
 
