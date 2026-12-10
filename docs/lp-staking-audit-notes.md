@@ -1906,7 +1906,7 @@ time, and a penalty for leaving early. NO multiplier and no signed weight came b
   vault leaves route bonuses out of the rate, a new module on an old pool reverts every delivery (no
   `recordBurnTime`). `StakingMigrator.sol`, `StakingMigratorBase.sol` and `TransitionReceiver.sol`
   did not change; the migrator's runtime is still 24,256 bytes, its creation code (with the module)
-  grew to 44,192 bytes.
+  grew to 44,435 bytes (`forge build --sizes`, with the top-up of option 2).
 - **Tests.** `WeightedStakingPoolV3.t.sol` (the two worked examples of the brief as exact tests,
   the penalty curve, the forfeiture rounding, the burn day, `creditBonus` access),
   `V3BonusVault.t.sol` (`reserve` credits the pool, fail closed; `onEarlyExit` touches no LP

@@ -1038,10 +1038,14 @@ Views: `stakingToken()`, `rewardToken()`, `activationEpoch()`, `endEpoch()`, `po
 `getUserWeight(user)`, `getTotalEffectiveWeight()`, `getPendingReward(user)`,
 `getCurrentPenaltyPct()` (basis points), `getCurrentPenalty(user)` (on the whole principal),
 `STAKE_VOUCHER_TYPEHASH()`, `STAKE_BONUS_BPS()`, `BONUS_MIN_DAYS_LEFT()`, `MAX_PENALTY_BPS()`,
-`MIN_PENALTY_BPS()`, `BPS_DENOMINATOR()`, `bonusCutoff()`, `previewStakeBonus(amount)`.
-Events: `PoolInitialized(stakingToken, activationEpoch, endEpoch, signer)`,
+`MIN_PENALTY_BPS()`, `BPS_DENOMINATOR()`, `bonusCutoff()`, `previewStakeBonus(amount)`,
+`payoutStarted()`.
+Events of the staking contract (its compiled ABI, besides the inherited `Initialized`, `Upgraded`,
+`OwnershipTransferStarted`, `OwnershipTransferred` and `EIP712DomainChanged`):
+`PoolInitialized(stakingToken, activationEpoch, endEpoch, signer)`,
 `RewardTermsInitialized(rewardToken, penaltyReceiver, rewardTarget, maxPenaltyBps, minPenaltyBps,
 bpsDenominator)`, `RewardClaimed(user, reward, userWeight, totalEffectiveWeight)`,
+`RewardTargetSet(previousTarget, newTarget)`,
 `Staked(user, amount)`, `StakedFor(user, by, amount)`, `BonusCredited(user, amount)`,
 `WeightBackdated(user, amount, burnTime, weight)`, `Withdrawn(user, amount, forfeitedWeight, penalty)`,
 `Unstaked(user, amount, reward, claimedRewards, userWeight, totalEffectiveWeight)`,
@@ -1050,15 +1054,19 @@ bpsDenominator)`, `RewardClaimed(user, reward, userWeight, totalEffectiveWeight)
 `GlobalUpdated(totalStaked, totalWeightedStaked, totalAccumulatedWeight, totalForfeitedWeight,
 totalPenalized, totalRewardsClaimed, timestamp)`, `NonceUsed(user, nonce)`,
 `SignerChanged(oldSigner, newSigner)`, `MigratorSet(previous, new)`, `BonusVaultSet(previous, new)`.
-What each wallet brought in per route stays in the migrator's events: `Compounded(user, principal,
-usdcIn, assetBought, staked, bonus)`, `MovedToLp(user, tokenId, usdcIn, assetToLp, restaked,
-lpBonus, v3Bonus)` (+ `UsdcRefunded(user, amount)` for the USDC the position did not take),
-`ClaimRestaked(user, principal, bonus)`. Storage: the stack #6 layout, the reward and weight fields
+The staking contract has NO route events: what each wallet brought in per route is in the
+`StakingMigrator`'s events, `Compounded(user, principal, usdcIn, assetBought, staked, bonus)`,
+`MovedToLp(user, tokenId, usdcIn, assetToLp, restaked, lpBonus, v3Bonus)` (+ `UsdcRefunded(user,
+amount)` for the USDC the position did not take) and `ClaimRestaked(user, principal, bonus)`, and
+for the transition in its `TransitionDelivered`. Storage: the stack #6 layout, the reward and weight fields
 written again under their old names, `StakeInfo.weight` holding the bonus (old member name kept: the
-upgrade validator does not read a rename annotation on a struct member), `penaltyReceiver` and
-`rewardTarget` appended (audit notes item 19). Errors: `NotMigrator`, `NotBonusVault`,
-`RenounceDisabled`, `BonusVaultLocked`, `SurplusExceeded`, `RewardTargetExceeded(newTotal,
-rewardTarget)`, `RewardsNotFunded(totalRewards, rewardTarget)`.
+upgrade validator does not read a rename annotation on a struct member), `penaltyReceiver`,
+`rewardTarget` and `payoutStarted` appended (audit notes item 19). Errors of the staking contract
+(besides the inherited OpenZeppelin ones): `NotMigrator(caller, migrator)`,
+`NotBonusVault(caller, bonusVault)`, `RenounceDisabled()`, `BonusVaultLocked(current, endEpoch)`,
+`SurplusExceeded(requested, available)`, `RewardTargetExceeded(newTotal, rewardTarget)`,
+`RewardsNotFunded(totalRewards, rewardTarget)`, `RewardTargetFrozen(totalRewardsClaimed)`,
+`ZeroRewardTarget()`, `RewardTargetBelowFunded(newTarget, totalRewards)`.
 
 The LP vault refuses to unlink or replace the listener while its `totalLpReserved()` is above zero
 (`ListenerHasReservations`); the v3-pool reservations do not hold the link. It also refuses a

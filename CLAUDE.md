@@ -283,10 +283,11 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   transient storage); `withdraw(amount)` before the end (from the activation: a penalty 50 % -> 5 %
   in a straight line to `penaltyReceiver`, the weight of the amount and of the whole bonus forfeited,
   rounded up; always: the bonus to 0 and `bonusVault.onEarlyExit(user)` fail closed);
-  `unstake()` after the end (principal + `totalRewards x weight / totalEffectiveWeight`, needs
-  `totalRewards > 0`), `emergencyUnstake()` (principal only, no forfeiture); `addRewards` /
-  `recoverExcessRewards` / `setSigner` / `setMigrator` / `setBonusVault` / `recoverERC20` (owner;
-  never the reward token), renounce disabled. The stack #6 layout's reward fields are written again
+  `unstake()` after the end (ALWAYS the whole principal; the reward `totalRewards x weight /
+  totalEffectiveWeight` only once the pool holds its full target, otherwise the claim is kept for
+  `claimReward()`), `emergencyUnstake()` (principal only, no forfeiture, the claim kept);
+  `addRewards` / `setRewardTarget` / `recoverExcessRewards` / `setSigner` / `setMigrator` /
+  `setBonusVault` / `recoverERC20` (owner; never the reward token), renounce disabled. The stack #6 layout's reward fields are written again
   under their old names; `StakeInfo.weight` holds the bonus (the upgrade validator does not read a
   rename annotation on a struct member); `penaltyReceiver` and `rewardTarget` are appended. Deployed
   FRESH (new proxies only, see below). THE REWARD TARGET (the owner's rule of 2026-12-10): the USDC

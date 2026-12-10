@@ -44,11 +44,19 @@ import "./interfaces/IStakingV3.sol";
  *  positive) to the wallet's and to the total accumulated weight, `delta` being the amount added.
  *  A direct {stake} never reads it.
  *
- *  THE REWARD. The owner (the timelock) funds the pool in `rewardToken` (USDC) with {addRewards}.
- *  After the end {unstake} pays the whole principal and `totalRewards x walletWeight /
- *  totalEffectiveWeight`, where the effective total is the accumulated total less the forfeited
- *  weight. {emergencyUnstake} after the end pays the principal only and forfeits nothing: its
- *  share stays in the denominator and is recovered by the owner with {recoverExcessRewards}.
+ *  THE REWARD. The owner (the timelock) funds the pool in `rewardToken` (USDC) with {addRewards},
+ *  in any number of parts, before or after the end, up to `rewardTarget` and never above it. The
+ *  USDC is paid only once the pool holds its FULL target ({rewardsFunded}); a wallet's share is
+ *  `totalRewards x walletWeight / totalEffectiveWeight`, where the effective total is the
+ *  accumulated total less the forfeited weight. After the end {unstake} ALWAYS returns the whole
+ *  principal; it also pays the share when the pool is funded, otherwise the wallet keeps its final
+ *  weight as its claim. {claimReward} pays a kept claim once the pool is funded, whether the
+ *  principal is still staked or already taken. {emergencyUnstake} after the end pays the principal
+ *  only, forfeits nothing and keeps the claim for {claimReward}. A wallet is paid once (its weight
+ *  is cleared, the denominator never shrinks). {setRewardTarget} (owner) moves the target until the
+ *  payout starts ({payoutStarted}, the first payout, a zero one included), never to zero and never
+ *  below `totalRewards`. {recoverExcessRewards} moves only what is above `totalRewards -
+ *  totalRewardsClaimed`.
  *
  *  LEAVING EARLY. {withdraw} before `endEpoch`, any amount:
  *    - from `activationEpoch` on, a penalty on the withdrawn $ASSET falling in a straight line from
@@ -72,13 +80,13 @@ import "./interfaces/IStakingV3.sol";
  *
  *  STORAGE. The ERC-7201 namespace keeps the v2-shaped layout of the Sepolia stack #6 proxy, and
  *  the reward, weight and penalty fields are written again under their old names and slots.
- *  `StakeInfo.weight` holds the loyalty bonus (old name kept, see the struct). `penaltyReceiver` is
- *  appended at the end. The accounting
- *  is only correct on a proxy that held no stake when this implementation was installed (a fresh
- *  deployment): the totals of a proxy upgraded with stakes in it would not include them.
+ *  `StakeInfo.weight` holds the loyalty bonus (old name kept, see the struct). `penaltyReceiver`,
+ *  `rewardTarget` and `payoutStarted` are appended at the end. The contract is deployed on NEW
+ *  proxies only: a proxy upgraded to it while holding stakes would not have them in its totals
+ *  (and its exits can lock); the deploy tools refuse that upgrade.
  *
  *  ADMIN: owner (the timelock) only — upgrades, `setSigner`, `setMigrator`, `setBonusVault`,
- *  `addRewards`, `recoverExcessRewards`, `recoverERC20` (not the reward token; of the staking
+ *  `addRewards`, `setRewardTarget`, `recoverExcessRewards`, `recoverERC20` (not the reward token; of the staking
  *  token only the surplus above {totalStaked}). Ownership is two-step and `renounceOwnership`
  *  reverts (it would freeze the upgrade path).
  */
