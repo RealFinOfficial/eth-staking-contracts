@@ -711,57 +711,6 @@
       "retiredReason": "replaced by the rehearsal set of 2026-12-02",
       "retiredInFavourOf": "0xf02024F0166199eee4ab0D79C83eFC28862C936e"
     },
-    "WeightedStakingPoolV3": {
-      "address": "0xe3C03409f22e67DFc6E598e8cC4F597BA502eBFA",
-      "deployTx": "0xbdb4a0e40c0abb24494a1bed8f7c206916709bbb7d20ce2300485f5f131e4da3",
-      "block": 61958597,
-      "implementation": "0xE0A964F44C0265c2938a530AF8895Fda4520C7D0",
-      "implementationTx": "0x5bd789684c4da97b42f3aae3f47334143f4fb01645b15594cfa78b87aae0a37b",
-      "stakingToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
-      "activationEpoch": 1796209200,
-      "endEpoch": 1803985200,
-      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
-      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160"
-    },
-    "V3BonusVault": {
-      "address": "0x885788e2A90c6Dd6fA768403D71b1ab90EE4caA3",
-      "deployTx": "0xa3a34821500dd22652aa3ed4d777ac3d6ec5fde411de4097000704e83d192c6d",
-      "block": 61958603,
-      "implementation": "0xF6f1377d68e3A7AdA590D3f1520c64B1738b1ecA",
-      "implementationTx": "0x9efb4f4d2d51e0e098b663e4aaa10ecf8f199df63b1d9e5a3dd6aa7adc2fbe24",
-      "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
-      "pool": "0xe3C03409f22e67DFc6E598e8cC4F597BA502eBFA",
-      "vault": "0x7298e80151bD757d3C8637EDf79304dd61fF8769",
-      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160"
-    },
-    "StakingMigrator": {
-      "address": "0x46b81beb8bC505c279a94D58670c666825dE207c",
-      "deployTx": "0x39813ad829f1547d91e7fb1f7339f93fa118bee1363143862ea8cd9a215284e0",
-      "block": 61958609,
-      "implementation": "0x4243719e5889756bd3a5c6FC7A4e9aE78DF6Fecd",
-      "implementationTx": "0x4cd8561c2c8d3230eba641378261b4eda1359c7f239cdd45e54b373e861f506d",
-      "lpVault": "0x7298e80151bD757d3C8637EDf79304dd61fF8769",
-      "usdc": "0x5425890298aed601595a70AB815c96711a31Bc65",
-      "asset": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
-      "stakingPool": "0xe3C03409f22e67DFc6E598e8cC4F597BA502eBFA",
-      "bonusVault": "0x885788e2A90c6Dd6fA768403D71b1ab90EE4caA3",
-      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
-      "twapWindow": 300,
-      "maxTwapDeviationTicks": 953,
-      "valuationWindow": 1800,
-      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160"
-    },
-    "TransitionReceiver": {
-      "address": "0xf02024F0166199eee4ab0D79C83eFC28862C936e",
-      "deployTx": "0xf26ef88a0a0cc3f856f8b3d2fc959ddc2a7865453433b69698171884a8d7fc5e",
-      "block": 61958615,
-      "implementation": "0x4422F40e12ea00Da370741b7959C36229B929c25",
-      "implementationTx": "0xddf01d42863482ae7dd3c35a47c918552efb10b1461707596280ef8a058b262e",
-      "migrator": "0x46b81beb8bC505c279a94D58670c666825dE207c",
-      "deliverer": "0xFe7437EF027299e4d458628DE94F1C6aFA91536A",
-      "holderInitCodeHash": "0xc9fdfcb43183a49244ffe584d9e69edfb144922f0930ecd33fd099814b33579b",
-      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160"
-    },
     "TimelockControllerRetired20261201": {
       "address": "0x3742452Cc02648a2Fd857D1520d314C6a1EdCF59",
       "deployTx": "0x156bb6f0cdb872c1198e5b31285998f127927d5e7a5a078297b7f74fb3e758bb",
@@ -939,6 +888,123 @@
       "retiredOn": "2026-12-02",
       "retiredReason": "replaced by the rehearsal set of 2026-12-02",
       "retiredInFavourOf": "0xDA08Db160e5E0fF844CFDE5a5A89C221eA3ae50A"
+    },
+    "WeightedStakingPoolV3Retired20261202": {
+      "address": "0xe3C03409f22e67DFc6E598e8cC4F597BA502eBFA",
+      "deployTx": "0xbdb4a0e40c0abb24494a1bed8f7c206916709bbb7d20ce2300485f5f131e4da3",
+      "block": 61958597,
+      "implementation": "0xE0A964F44C0265c2938a530AF8895Fda4520C7D0",
+      "implementationTx": "0x5bd789684c4da97b42f3aae3f47334143f4fb01645b15594cfa78b87aae0a37b",
+      "stakingToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "activationEpoch": 1796209200,
+      "endEpoch": 1803985200,
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160",
+      "retiredOn": "2026-12-11",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-11",
+      "retiredInFavourOf": "0x0043B79C98B3f294cF586E47f886FA1d3B3B602f"
+    },
+    "V3BonusVaultRetired20261202": {
+      "address": "0x885788e2A90c6Dd6fA768403D71b1ab90EE4caA3",
+      "deployTx": "0xa3a34821500dd22652aa3ed4d777ac3d6ec5fde411de4097000704e83d192c6d",
+      "block": 61958603,
+      "implementation": "0xF6f1377d68e3A7AdA590D3f1520c64B1738b1ecA",
+      "implementationTx": "0x9efb4f4d2d51e0e098b663e4aaa10ecf8f199df63b1d9e5a3dd6aa7adc2fbe24",
+      "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "pool": "0xe3C03409f22e67DFc6E598e8cC4F597BA502eBFA",
+      "vault": "0x7298e80151bD757d3C8637EDf79304dd61fF8769",
+      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160",
+      "retiredOn": "2026-12-11",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-11",
+      "retiredInFavourOf": "0x0346375A785cD2999585632B2e8eB3c051619142"
+    },
+    "StakingMigratorRetired20261202": {
+      "address": "0x46b81beb8bC505c279a94D58670c666825dE207c",
+      "deployTx": "0x39813ad829f1547d91e7fb1f7339f93fa118bee1363143862ea8cd9a215284e0",
+      "block": 61958609,
+      "implementation": "0x4243719e5889756bd3a5c6FC7A4e9aE78DF6Fecd",
+      "implementationTx": "0x4cd8561c2c8d3230eba641378261b4eda1359c7f239cdd45e54b373e861f506d",
+      "lpVault": "0x7298e80151bD757d3C8637EDf79304dd61fF8769",
+      "usdc": "0x5425890298aed601595a70AB815c96711a31Bc65",
+      "asset": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "stakingPool": "0xe3C03409f22e67DFc6E598e8cC4F597BA502eBFA",
+      "bonusVault": "0x885788e2A90c6Dd6fA768403D71b1ab90EE4caA3",
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "twapWindow": 300,
+      "maxTwapDeviationTicks": 953,
+      "valuationWindow": 1800,
+      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160",
+      "retiredOn": "2026-12-11",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-11",
+      "retiredInFavourOf": "0x147066Ff5075B22D1914e97Cad66Ea9B83e846B3"
+    },
+    "TransitionReceiverRetired20261202": {
+      "address": "0xf02024F0166199eee4ab0D79C83eFC28862C936e",
+      "deployTx": "0xf26ef88a0a0cc3f856f8b3d2fc959ddc2a7865453433b69698171884a8d7fc5e",
+      "block": 61958615,
+      "implementation": "0x4422F40e12ea00Da370741b7959C36229B929c25",
+      "implementationTx": "0xddf01d42863482ae7dd3c35a47c918552efb10b1461707596280ef8a058b262e",
+      "migrator": "0x46b81beb8bC505c279a94D58670c666825dE207c",
+      "deliverer": "0xFe7437EF027299e4d458628DE94F1C6aFA91536A",
+      "holderInitCodeHash": "0xc9fdfcb43183a49244ffe584d9e69edfb144922f0930ecd33fd099814b33579b",
+      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160",
+      "retiredOn": "2026-12-11",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-11",
+      "retiredInFavourOf": "0x8786455ceE8E3A793FB629d665Dc995Ce8265FF6"
+    },
+    "WeightedStakingPoolV3": {
+      "address": "0x0043B79C98B3f294cF586E47f886FA1d3B3B602f",
+      "deployTx": "0x51fb9966a8960842e0c0b56e23dfde655baddd590a90018738b144b52116188e",
+      "block": 62457697,
+      "implementation": "0x57a2A9110B0AD6068b36049189f51c2eD1D94ba0",
+      "implementationTx": "0x06d848b97fc302094771182229ba63953b0a012161aa587a01e873bd624805aa",
+      "stakingToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "rewardToken": "0x5425890298aed601595a70AB815c96711a31Bc65",
+      "activationEpoch": 1796984100,
+      "endEpoch": 1804760100,
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "penaltyReceiver": "0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a",
+      "rewardTarget": "10000000",
+      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160"
+    },
+    "V3BonusVault": {
+      "address": "0x0346375A785cD2999585632B2e8eB3c051619142",
+      "deployTx": "0x443eadc942ced6dd8a3ee8a45c8d4796556e038f7d2787b3cbed6dcfc6bc97f2",
+      "block": 62457702,
+      "implementation": "0x1aFadf4F994BFe7ED07588C8C937d73129D9DdDE",
+      "implementationTx": "0xb67196049e4caedbeaa0ef7301c4b00d7d4f4323a6e3b1a30a2063cc666a3514",
+      "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "pool": "0x0043B79C98B3f294cF586E47f886FA1d3B3B602f",
+      "vault": "0x7298e80151bD757d3C8637EDf79304dd61fF8769",
+      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160"
+    },
+    "StakingMigrator": {
+      "address": "0x147066Ff5075B22D1914e97Cad66Ea9B83e846B3",
+      "deployTx": "0x0341946945996725bb868d1e4094d640c37ebe5be35e21b0fe675e6a9b4c19c5",
+      "block": 62457707,
+      "implementation": "0x1B4ABEF7FF12f74094A78592B0bf1E532A00190A",
+      "implementationTx": "0xea90c0acd1dacd830954194aae72d8b46686f1636a67babd917f567541c5aa9d",
+      "lpVault": "0x7298e80151bD757d3C8637EDf79304dd61fF8769",
+      "usdc": "0x5425890298aed601595a70AB815c96711a31Bc65",
+      "asset": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
+      "stakingPool": "0x0043B79C98B3f294cF586E47f886FA1d3B3B602f",
+      "bonusVault": "0x0346375A785cD2999585632B2e8eB3c051619142",
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "twapWindow": 300,
+      "maxTwapDeviationTicks": 953,
+      "valuationWindow": 1800,
+      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160"
+    },
+    "TransitionReceiver": {
+      "address": "0x8786455ceE8E3A793FB629d665Dc995Ce8265FF6",
+      "deployTx": "0x6bbcf1b90506ffb5a20750cd860e8c4a93ae367681df6b6b193f6926de477602",
+      "block": 62457714,
+      "implementation": "0xDdDB5669365034fcB92F28423b54b8f12c230900",
+      "implementationTx": "0x1869d647d78d8d4fb362dfefd1d6299a09a16b35e9113a401cdb089c10f1de82",
+      "migrator": "0x147066Ff5075B22D1914e97Cad66Ea9B83e846B3",
+      "deliverer": "0xFe7437EF027299e4d458628DE94F1C6aFA91536A",
+      "holderInitCodeHash": "0xc9fdfcb43183a49244ffe584d9e69edfb144922f0930ecd33fd099814b33579b",
+      "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160"
     }
   },
   "11155111": {
@@ -1458,20 +1524,20 @@
       "retiredInFavourOf": "0xe89F1b119276C1820B76CA580F0A23b43Cf5154a"
     },
     "StakingPool": {
-      "address": "0x7EA31C293e78caF83D1aD0993a69A054aC214d77",
-      "deployTx": "0x3d964aa1263e65fd043d4b938e513c9cef4fec4562197ae1bebefb06b560ff32",
-      "block": 12255974,
-      "activationEpoch": 1796205600,
-      "endEpoch": 1796207400
+      "address": "0xf383BD24D076f5dae998eE6F1A9Ed9620871Ec7C",
+      "deployTx": "0x02089e6e2c1b3c29c3e2a64e13498c2c0725bc2886942a5804f48108b3a79f02",
+      "block": 12314259,
+      "activationEpoch": 1796976900,
+      "endEpoch": 1796980500
     },
     "WeightedStakingPoolTest": {
-      "address": "0x93778f80af3feD9B438fCA4AC09Ed309F371C34d",
-      "deployTx": "0xd0b3f8a3c7403a6d58fb347733f2fbc7f43f16d93d8c7c18e123634ad5915105",
-      "block": 12255984,
+      "address": "0xAa9807E0e6d1635E44c211a66d2fB89c1Fe51344",
+      "deployTx": "0xe98f3b0348613f098f659d57f9f093ec8fad4f06d583979853ac43b487dcd02a",
+      "block": 12314262,
       "stakingToken": "0x0A5BCe3bc08608C9B4A4d88bA216fe203DA74861",
       "rewardToken": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
-      "activationEpoch": 1796207400,
-      "endEpoch": 1796209200,
+      "activationEpoch": 1796980500,
+      "endEpoch": 1796984100,
       "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35"
     },
     "StakingPoolRetired20261201": {
@@ -1509,6 +1575,29 @@
       "retiredOn": "2026-12-02",
       "retiredReason": "wrong tokens, unused (deployed with the registry's LPZapper tokens instead of the test ASSET and Circle test USDC of the 12-01 Road; holds 10 tUSDC of reward, no stake)",
       "retiredInFavourOf": "0x93778f80af3feD9B438fCA4AC09Ed309F371C34d"
+    },
+    "StakingPoolRetired20261202": {
+      "address": "0x7EA31C293e78caF83D1aD0993a69A054aC214d77",
+      "deployTx": "0x3d964aa1263e65fd043d4b938e513c9cef4fec4562197ae1bebefb06b560ff32",
+      "block": 12255974,
+      "activationEpoch": 1796205600,
+      "endEpoch": 1796207400,
+      "retiredOn": "2026-12-11",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-11",
+      "retiredInFavourOf": "0xf383BD24D076f5dae998eE6F1A9Ed9620871Ec7C"
+    },
+    "WeightedStakingPoolTestRetired20261202": {
+      "address": "0x93778f80af3feD9B438fCA4AC09Ed309F371C34d",
+      "deployTx": "0xd0b3f8a3c7403a6d58fb347733f2fbc7f43f16d93d8c7c18e123634ad5915105",
+      "block": 12255984,
+      "stakingToken": "0x0A5BCe3bc08608C9B4A4d88bA216fe203DA74861",
+      "rewardToken": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+      "activationEpoch": 1796207400,
+      "endEpoch": 1796209200,
+      "signer": "0x5576bD37419dadAab305cca998E16BcD73318A35",
+      "retiredOn": "2026-12-11",
+      "retiredReason": "replaced by the rehearsal set of 2026-12-11",
+      "retiredInFavourOf": "0xAa9807E0e6d1635E44c211a66d2fB89c1Fe51344"
     }
   }
 }
