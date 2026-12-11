@@ -1327,7 +1327,7 @@ rehearsal wallet (not only from `PRIVATE_KEY`, as `stake.js` does). Code: `scrip
 | Variable | Meaning |
 |---|---|
 | `V3R_STAKING` | the target staking contract; `sw2-stake` refuses anything but a `WeightedStakingPool`, `v1-stake` anything but a `StakingPool` |
-| `V3R_WHO` | the wallets, comma-separated (`A`, `B`, `C`, `D`, `E` of the wallets file). Defaults: `fund` B,C (refuses A, the sender); `sw2-stake` A,B,C; `v1-stake` required |
+| `V3R_WHO` | the wallets, comma-separated (`A` to `I` of the wallets file). Defaults: `fund` B,C (refuses A, the sender); `sw2-stake` A,B,C; `v1-stake` required |
 | `V3R_AMOUNT` | whole tokens of the staking token (its own decimals), default 10000 |
 | `V3R_DRY_RUN` | `1` / `yes` / `true`: print every transaction that would be sent (`WOULD SEND [who address] what -> contract, token, amount`) and send nothing |
 

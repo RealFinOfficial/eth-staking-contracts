@@ -528,7 +528,7 @@ async function main() {
     const keys = readJson(walletsFile, null);
     if (!keys) throw new Error(`${walletsFile} does not exist (the targeted commands generate no wallets)`);
     const wallets = { A: await pools.getSigner() };
-    for (const w of ["B", "C", "D", "E"]) if (keys[w]) wallets[w] = new E.Wallet(keys[w].privateKey, E.provider);
+    for (const w of ["B", "C", "D", "E", "F", "G", "H", "I"]) if (keys[w]) wallets[w] = new E.Wallet(keys[w].privateKey, E.provider);
     return runStakeCommand({ action, chainId, wallets, env: process.env, weightKey: process.env.PRIVATE_KEY, stateFile });
   }
   if (!actions[action]) {
