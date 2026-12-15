@@ -241,7 +241,86 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
     ).to.be.rejectedWith(/not this run's/);
     await expect(
       script.deployContracts({ chainId: 31337, deployer: w.owner, config: { ...config, rewardTarget: "74999" } })
-    ).to.be.rejectedWith(/reward target 75000000000 base units, not this run's 74999000000/);
+    ).to.be.rejectedWith(/rewardTarget\(\): on chain 75000000000 base units.*this run 74999000000 base units/s);
+  });
+
+  // Fix of 2026-12-15: a rerun with moved dates, another stake signer or another reward target used to
+  // reuse the recorded contract and print this run's values as if they applied. Each difference stops it.
+  describe("a rerun compares the dates, the signer and the reward target with the recorded contract", function () {
+    const iso = (s) => new Date(Number(s) * 1000).toISOString();
+    let first;
+
+    beforeEach(async function () {
+      first = await script.deployStakingV3({ config, deployer: w.owner });
+    });
+
+    it("an equal rerun still passes", async function () {
+      await script.checkRecordedPool(first.addresses.pool, config);
+      const again = await script.deployContracts({ chainId: 31337, deployer: w.owner, config });
+      expect(again.pool.address).to.equal(first.addresses.pool);
+    });
+
+    it("a moved activation date stops the run and asks for new proxies", async function () {
+      const moved = config.activationEpoch + 3600;
+      const rejection = expect(
+        script.checkRecordedPool(first.addresses.pool, { ...config, activationEpoch: moved })
+      ).to.be.rejectedWith(
+        new RegExp(
+          `activationEpoch\\(\\): on chain ${config.activationEpoch} \\(${iso(config.activationEpoch)}\\), ` +
+            `this run ${moved} \\(${iso(moved)}\\).*cannot change.*NEW proxies.*WeightedStakingPoolV3, ` +
+            "V3BonusVault, StakingMigrator, TransitionReceiver",
+          "s"
+        )
+      );
+      await rejection;
+    });
+
+    it("a moved end date stops the run", async function () {
+      const moved = config.endEpoch + 86400;
+      await expect(
+        script.deployContracts({ chainId: 31337, deployer: w.owner, config: { ...config, endEpoch: moved } })
+      ).to.be.rejectedWith(
+        new RegExp(`endEpoch\\(\\): on chain ${config.endEpoch} \\(${iso(config.endEpoch)}\\), this run ${moved}`)
+      );
+    });
+
+    it("another stake signer stops the run and names setSigner", async function () {
+      await expect(
+        script.checkRecordedPool(first.addresses.pool, { ...config, stakeSigner: w.alice.address })
+      ).to.be.rejectedWith(
+        new RegExp(`signer\\(\\): on chain ${w.signer.address}, this run ${w.alice.address}.*timelock.*setSigner`, "s")
+      );
+    });
+
+    it("another reward target stops the run and names setRewardTarget", async function () {
+      await expect(
+        script.checkRecordedPool(first.addresses.pool, { ...config, rewardTarget: "80000" })
+      ).to.be.rejectedWith(
+        /rewardTarget\(\): on chain 75000000000 base units.*this run 80000000000 base units.*timelock.*setRewardTarget/s
+      );
+    });
+
+    it("several differences are all named in one error", async function () {
+      const err = await script
+        .checkRecordedPool(first.addresses.pool, {
+          ...config,
+          activationEpoch: config.activationEpoch + 1,
+          endEpoch: config.endEpoch + 1,
+          stakeSigner: w.alice.address,
+          rewardTarget: "1",
+        })
+        .then(
+          () => null,
+          (e) => e
+        );
+      expect(err, "the run stops").to.be.an("error");
+      for (const field of ["activationEpoch()", "endEpoch()", "signer()", "rewardTarget()"]) {
+        expect(err.message).to.include(field);
+      }
+      expect(err.message).to.match(/NEW proxies/);
+      expect(err.message).to.match(/setRewardTarget/);
+      expect(err.message).to.match(/setSigner/);
+    });
   });
 
   it("a rerun refuses a recorded staking contract that is not on the reward revision", async function () {

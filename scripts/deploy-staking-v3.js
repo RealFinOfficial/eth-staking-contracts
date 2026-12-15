@@ -75,6 +75,9 @@ const lpTimelock = require("./lp-timelock");
 // A recorded staking contract is reused only when it already runs Road to Mainnet Staking with this
 // run's V3_REWARD_TOKEN and V3_PENALTY_RECEIVER (`checkRecordedPool`); an older one stops the run:
 // Road to Mainnet Staking is deployed on NEW proxies, never by upgrading a staking contract in place.
+// It must also hold this run's V3_ACTIVATION_EPOCH, V3_END_EPOCH, V3_STAKE_SIGNER and V3_REWARD_TARGET,
+// or the run stops before printing anything: moved dates need four NEW proxies (the contract cannot
+// change them), a new signer or target is set on the live contract by the timelock first.
 // A recorded `TransitionReceiver` is reused only when its immutable `migrator()` is the migrator of
 // this run; a receiver bound to another migrator stops the run (remove its entry to deploy a new one).
 //
@@ -318,6 +321,9 @@ const POOL_REWARD_ABI = [
   "function rewardToken() view returns (address)",
   "function penaltyReceiver() view returns (address)",
   "function rewardTarget() view returns (uint256)",
+  "function activationEpoch() view returns (uint256)",
+  "function endEpoch() view returns (uint256)",
+  "function signer() view returns (address)",
 ];
 
 /**
@@ -325,7 +331,8 @@ const POOL_REWARD_ABI = [
  * for the chain is reused ONLY when it already runs Road to Mainnet Staking with this run's reward
  * token and penalty receiver. An older contract (the minimal pool, no `rewardToken()` /
  * `penaltyReceiver()`, or a zero reward token) is never reused: Road to Mainnet Staking needs NEW
- * proxies, so the run stops and names the entry to remove.
+ * proxies, so the run stops and names the entry to remove. Since 2026-12-15 it also needs this run's
+ * dates, stake signer and reward target; every difference is named with both values.
  */
 async function checkRecordedPool(address, config) {
   const pool = new hre.ethers.Contract(address, POOL_REWARD_ABI, hre.ethers.provider);
@@ -358,14 +365,51 @@ async function checkRecordedPool(address, config) {
         `fixed at its initialization). Run with those values, or ${remove.charAt(0).toLowerCase()}${remove.slice(1)}`
     );
   }
+  // The dates, the stake signer and the reward target are printed by the run as if they applied, so
+  // a recorded contract with other values stops it (fix of 2026-12-15). Every difference is named.
+  const activationEpoch = await pool.activationEpoch();
+  const endEpoch = await pool.endEpoch();
+  const signer = hre.ethers.getAddress(await pool.signer());
   const target = await rewardTargetUnits(config);
-  if (rewardTarget !== target) {
-    throw new Error(
-      `The recorded ${POOL_KIND} ${address} has the reward target ${rewardTarget} base units, not this run's ` +
-        `${target} (V3_REWARD_TARGET ${config.rewardTarget}; fixed at its initialization). Run with that value, or ` +
-        `${remove.charAt(0).toLowerCase()}${remove.slice(1)}`
+  const dates = [];
+  const settable = [];
+  if (activationEpoch !== BigInt(config.activationEpoch)) {
+    dates.push(
+      `  activationEpoch(): on chain ${activationEpoch} (${pools.epochToIso(Number(activationEpoch))}), ` +
+        `this run ${config.activationEpoch} (${pools.epochToIso(config.activationEpoch)}) [V3_ACTIVATION_EPOCH]`
     );
   }
+  if (endEpoch !== BigInt(config.endEpoch)) {
+    dates.push(
+      `  endEpoch(): on chain ${endEpoch} (${pools.epochToIso(Number(endEpoch))}), ` +
+        `this run ${config.endEpoch} (${pools.epochToIso(config.endEpoch)}) [V3_END_EPOCH]`
+    );
+  }
+  if (!sameAddress(signer, config.stakeSigner)) {
+    settable.push(`  signer(): on chain ${signer}, this run ${config.stakeSigner} [V3_STAKE_SIGNER]`);
+  }
+  if (rewardTarget !== target) {
+    settable.push(
+      `  rewardTarget(): on chain ${rewardTarget} base units, this run ${target} base units ` +
+        `[V3_REWARD_TARGET ${config.rewardTarget}]`
+    );
+  }
+  if (dates.length === 0 && settable.length === 0) return;
+  const lines = [`The recorded ${POOL_KIND} ${address} differs from this run:`, ...dates, ...settable];
+  if (dates.length > 0) {
+    lines.push(
+      "The contract cannot change its dates: a moved campaign needs NEW proxies. Remove or rename the four " +
+        `registry entries ${POOL_KIND}, ${BONUS_KIND}, ${MIGRATOR_KIND}, ${RECEIVER_KIND} in deployments.json, ` +
+        "then run again."
+    );
+  }
+  if (settable.length > 0) {
+    lines.push(
+      "The stake signer and the reward target of a live contract are changed by the timelock (setSigner, " +
+        "setRewardTarget), not by this run: run with the values that are on chain."
+    );
+  }
+  throw new Error(lines.join("\n"));
 }
 
 /**
@@ -707,8 +751,8 @@ async function main() {
   const config = readConfig(chainId);
   const now = (await hre.ethers.provider.getBlock("latest")).timestamp;
   if (config.endEpoch <= now) throw new Error(`V3_END_EPOCH (${config.endEpoch}) is already in the past`);
-  // A recorded staking contract is checked BEFORE anything is printed, so this run's reward token and
-  // penalty receiver are never shown as if they applied to an older contract it would reuse.
+  // A recorded staking contract is checked BEFORE anything is printed, so this run's reward token,
+  // penalty receiver, dates, signer and target are never shown as if they applied to a contract it would reuse.
   const recordedPoolAddress = pools.registryAddress(chainId, POOL_KIND);
   if (recordedPoolAddress) await checkRecordedPool(hre.ethers.getAddress(recordedPoolAddress), config);
 
@@ -768,7 +812,7 @@ async function main() {
       `  2. once the pool has the liquidity routes 1 and 2 need: StakingMigrator(${addresses.migrator}).unpauseCompound()\n` +
       "     (the LP vault's operator; route 3 is open from the batch onwards)\n" +
       "  2b. the USDC reward pool, through the timelock (the pool's owner): V3_POOL=" + addresses.pool + " \\\n" +
-      "     V3_REWARD_AMOUNT=<units> npx hardhat run scripts/v3-add-rewards-batch.js, then schedule and execute the batch\n" +
+      "     V3_REWARD_AMOUNT=<whole tokens, e.g. 75000> npx hardhat run scripts/v3-add-rewards-batch.js, then schedule and execute the batch\n" +
       "  3. for every BonusListenerFailed(tokenId) the LP vault emits, the backend raises the alert\n" +
       "     lp.vault.bonus_listener_failed; the operator (or anyone) then sends, from any wallet,\n" +
       `     V3BonusVault(${addresses.bonusVault}).reconcileLp(tokenId) (before or after the unlock)`

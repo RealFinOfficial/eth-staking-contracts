@@ -1123,7 +1123,11 @@ from what the vault holds after the upgrade), `LPStakingVault.setBonusListener(b
 `LPStakingVault.setStakeOperator(migrator, true)`. A run RESUMES: a kind already recorded in
 deployments.json for the chain is reused (printed "recorded at …, reused") instead of deployed again,
 every wiring step and batch call already on chain is skipped, and an up-to-date stack yields no
-batch. To deploy afresh, remove the three registry entries first. After the batch: fund the bonus vault, and
+batch. A recorded staking contract whose `activationEpoch()`, `endEpoch()`, `signer()` or
+`rewardTarget()` differs from `V3_ACTIVATION_EPOCH`, `V3_END_EPOCH`, `V3_STAKE_SIGNER` or
+`V3_REWARD_TARGET` stops the run before anything is printed or sent: moved dates need NEW proxies
+(the contract cannot change them), a new signer or target is set by the timelock (`setSigner`,
+`setRewardTarget`) and the run is given the on-chain values. To deploy afresh, remove the three registry entries first. After the batch: fund the bonus vault, and
 `StakingMigrator.unpauseCompound()` (the vault's operator) once the pool has the liquidity routes 1
 and 2 need. Registry kinds: `WeightedStakingPoolV3`, `V3BonusVault`, `StakingMigrator`. `CONFIRM=yes`
 on mainnet.
