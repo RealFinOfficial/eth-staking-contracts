@@ -291,7 +291,7 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   under their old names; `StakeInfo.weight` holds the bonus (the upgrade validator does not read a
   rename annotation on a struct member); `penaltyReceiver` and `rewardTarget` are appended. Deployed
   FRESH (new proxies only, see below). THE REWARD TARGET (the owner's rule of 2026-12-10): the USDC
-  is paid only when the pool holds its FULL target (`rewardTarget`, 75,000 USDC on mainnet,
+  is paid only when the pool holds its FULL target (`rewardTarget`, 82,500 USDC on mainnet,
   `V3_REWARD_TARGET`); `addRewards` fills it in any number of parts, before or after the end, never
   above it (`RewardTargetExceeded`). After the end `unstake()` ALWAYS returns the principal and pays
   the reward only once `rewardsFunded()`; otherwise the wallet keeps its final weight as its claim

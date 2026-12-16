@@ -89,7 +89,7 @@ const lpTimelock = require("./lp-timelock");
 //   V3_PENALTY_RECEIVER       required: the receiver of the early-withdrawal penalty (in $ASSET)
 //   V3_REWARD_TOKEN           the reward pool's token; default V3_USDC
 //   V3_REWARD_TARGET          required: the full reward pool in whole tokens of the reward token
-//                             (75000 for 75,000 USDC on mainnet), converted with its decimals read on
+//                             (82500 for 82,500 USDC on mainnet), converted with its decimals read on
 //                             chain. No USDC is paid to anyone before the pool holds exactly this
 //   V3_MIGRATOR_SIGNER        the TransitionVoucher signer; defaults to V3_STAKE_SIGNER
 //   V3_ASSET / V3_USDC        default: the LPZapper entry's `asset` / `usdc` in deployments.json
@@ -174,12 +174,12 @@ function readInteger(name, fallback) {
   return Number(raw);
 }
 
-/** A positive amount in whole tokens ("75000", "10.5"), kept as text until the decimals are read. */
+/** A positive amount in whole tokens ("82500", "10.5"), kept as text until the decimals are read. */
 function readWholeAmount(name) {
   const raw = process.env[name];
   if (raw === undefined || raw === "") throw new Error(`Set ${name}`);
   if (!/^[0-9]+(\.[0-9]+)?$/.test(raw) || !/[1-9]/.test(raw)) {
-    throw new Error(`${name} must be a positive amount in whole tokens, e.g. 75000 — got ${raw}`);
+    throw new Error(`${name} must be a positive amount in whole tokens, e.g. 82500 — got ${raw}`);
   }
   return raw;
 }
@@ -812,7 +812,7 @@ async function main() {
       `  2. once the pool has the liquidity routes 1 and 2 need: StakingMigrator(${addresses.migrator}).unpauseCompound()\n` +
       "     (the LP vault's operator; route 3 is open from the batch onwards)\n" +
       "  2b. the USDC reward pool, through the timelock (the pool's owner): V3_POOL=" + addresses.pool + " \\\n" +
-      "     V3_REWARD_AMOUNT=<whole tokens, e.g. 75000> npx hardhat run scripts/v3-add-rewards-batch.js, then schedule and execute the batch\n" +
+      "     V3_REWARD_AMOUNT=<whole tokens, e.g. 82500> npx hardhat run scripts/v3-add-rewards-batch.js, then schedule and execute the batch\n" +
       "  3. for every BonusListenerFailed(tokenId) the LP vault emits, the backend raises the alert\n" +
       "     lp.vault.bonus_listener_failed; the operator (or anyone) then sends, from any wallet,\n" +
       `     V3BonusVault(${addresses.bonusVault}).reconcileLp(tokenId) (before or after the unlock)`

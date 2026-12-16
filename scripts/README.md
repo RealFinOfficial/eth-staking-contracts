@@ -898,9 +898,9 @@ below). Forfeited amounts stay in the vault as surplus
 - The reward pool is the reward token (USDC) the owner sends in with `addRewards(amount)`: the
   owner is the timelock, so it goes through a batch, see "Funding the reward pool" below.
 - THE REWARD TARGET (the owner's rule of 2026-12-10). The USDC is paid out only when the reward
-  pool holds its FULL target, `rewardTarget()` (75,000 USDC on mainnet, `V3_REWARD_TARGET`).
+  pool holds its FULL target, `rewardTarget()` (82,500 USDC on mainnet, `V3_REWARD_TARGET`).
   `addRewards` fills it in any number of parts, before or after the end, and never above it
-  (`RewardTargetExceeded(newTotal, rewardTarget)`). While the pool holds less (1 USDC, or 74,999
+  (`RewardTargetExceeded(newTotal, rewardTarget)`). While the pool holds less (1 USDC, or 82,499
   USDC), a staker can take the principal after the end, but no USDC is paid to anyone. The USDC is
   locked, not lost: once the pool reaches the target (`rewardsFunded()`), every wallet gets the share
   of its weight, `totalRewards x walletWeight / totalEffectiveWeight` (rounded down), also a wallet
@@ -938,9 +938,9 @@ below). Forfeited amounts stay in the vault as surplus
   = 4,950 (day units); forfeited 4,950 x 60 / 110 = 2,700; kept 2,250 (= 50 x 45), and it continues
   at rate 50. Penalty 5 % + 45 % x 45 / 90 = 27.5 %: 36.25 $ASSET to the wallet, 13.75 to the
   penalty receiver.
-- Worked example (75,000 USDC, 90 days): X moves 100 with a 10 % option on day 0 (rate 110), Y
+- Worked example (82,500 USDC, 90 days): X moves 100 with a 10 % option on day 0 (rate 110), Y
   stakes 100 directly on day 0 (5 %, rate 105), Z stakes 100 on day 61 (the cutoff, no bonus, 29
-  days). Weights 9,900 / 9,450 / 2,900, total 22,250; rewards 33,370.79 / 31,853.93 / 9,775.28 USDC.
+  days). Weights 9,900 / 9,450 / 2,900, total 22,250; rewards 36,707.87 / 35,039.33 / 10,752.81 USDC.
 - NEW PROXIES ONLY (review fix of 2026-12-10). The pool is deployed FRESH for Road to Mainnet
   Staking and is never upgraded into the reward revision in place. Its storage keeps the stack #6
   layout and passes the upgrade validator, but a proxy upgraded while it holds stakes locks its
@@ -1099,7 +1099,7 @@ IMPL_TARGET=LPStakingVault npx hardhat run scripts/deploy-implementation.js --ne
 
 # 1. the three proxies, the direct wiring, the nominations and the timelock batch file
 V3_ACTIVATION_EPOCH=<unix> V3_END_EPOCH=<unix> V3_STAKE_SIGNER=0xBackendKey \
-  V3_PENALTY_RECEIVER=0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a V3_REWARD_TARGET=75000 \
+  V3_PENALTY_RECEIVER=0xD6719Ce10F1b499Bd8FE022AB045b991b996dA6a V3_REWARD_TARGET=82500 \
   V3_VAULT_IMPLEMENTATION=0xNewVaultImpl \
   npx hardhat run scripts/deploy-staking-v3.js --network sepolia
 
@@ -1138,7 +1138,7 @@ on mainnet.
 | `V3_STAKE_SIGNER` | the v3 pool's `StakeVoucher` signer (a direct `stake`) | required |
 | `V3_PENALTY_RECEIVER` | the receiver of the early-withdrawal penalty, in $ASSET | required |
 | `V3_REWARD_TOKEN` | the reward pool's token (must not be `V3_ASSET`) | `V3_USDC` |
-| `V3_REWARD_TARGET` | the full reward pool in whole tokens (75000 on mainnet); no USDC is paid before it is reached | required |
+| `V3_REWARD_TARGET` | the full reward pool in whole tokens (82500 on mainnet); no USDC is paid before it is reached | required |
 | `V3_MIGRATOR_SIGNER` | the `TransitionVoucher` signer | `V3_STAKE_SIGNER` |
 | `V3_ASSET`, `V3_USDC` | the two tokens | the `LPZapper` entry's `asset`, `usdc` |
 | `V3_LP_VAULT`, `V3_TIMELOCK` | the vault and the owner | the registry entries |
@@ -1172,7 +1172,7 @@ Any other token or recipient is refused when the operation is scheduled and agai
 executed, in a single operation and in a batch.
 
 ```bash
-V3_REWARD_AMOUNT=75000 [V3_POOL=0xPool] [V3_BATCH_FILE=<file>] \
+V3_REWARD_AMOUNT=82500 [V3_POOL=0xPool] [V3_BATCH_FILE=<file>] \
   npx hardhat run scripts/v3-add-rewards-batch.js --network avalanche-fuji
 TIMELOCK_ACTION=schedule-batch TIMELOCK_BATCH=<file> TIMELOCK_SALT_TAG=v3-add-rewards \
   npx hardhat run scripts/lp-timelock.js --network avalanche-fuji

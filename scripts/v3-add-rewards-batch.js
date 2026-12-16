@@ -23,19 +23,19 @@ const lpTimelock = require("./lp-timelock");
 // ──────────────────────── environment ────────────────────────
 //
 //   V3_REWARD_AMOUNT   required: the amount in whole tokens of the reward token (decimals read on
-//                      chain), e.g. 75000 for 75,000 USDC; a decimal point is allowed (10.5)
+//                      chain), e.g. 82500 for 82,500 USDC; a decimal point is allowed (10.5)
 //   V3_POOL            the WeightedStakingPoolV3 proxy; default the deployments.json entry
 //   V3_TIMELOCK        the chain's LPTimelock; default the deployments.json TimelockController
 //                      entry. The pool's owner() must be exactly this timelock and no ownership
 //                      handover may be pending, or the script stops
 //
 // The owner's rule of 2026-12-10: the pool pays its USDC only once it holds its FULL target
-// (`rewardTarget()`, 75,000 USDC on mainnet), and `addRewards` never goes above it
+// (`rewardTarget()`, 82,500 USDC on mainnet), and `addRewards` never goes above it
 // (`RewardTargetExceeded`). The funding may come in parts, before or after the end. The script
 // prints the target, the funded total and what is still missing, and refuses an amount above it.
 //   V3_BATCH_FILE      where to write the batch; default a file in the OS temp dir
 //
-//     V3_REWARD_AMOUNT=75000 npx hardhat run scripts/v3-add-rewards-batch.js --network avalanche-fuji
+//     V3_REWARD_AMOUNT=82500 npx hardhat run scripts/v3-add-rewards-batch.js --network avalanche-fuji
 
 const POOL_ABI = [
   "function owner() view returns (address)",
@@ -136,7 +136,7 @@ async function main() {
   const chainId = await pools.chainId();
   const raw = process.env.V3_REWARD_AMOUNT;
   if (!raw || !/^[0-9]+(\.[0-9]+)?$/.test(raw)) {
-    throw new Error("Set V3_REWARD_AMOUNT to the amount in whole tokens, e.g. 75000");
+    throw new Error("Set V3_REWARD_AMOUNT to the amount in whole tokens, e.g. 82500");
   }
   const poolAddress = process.env.V3_POOL || pools.registryAddress(chainId, lpTimelock.V3_POOL_KIND);
   if (!poolAddress) throw new Error(`Set V3_POOL: no ${lpTimelock.V3_POOL_KIND} recorded for chain ${chainId}`);
