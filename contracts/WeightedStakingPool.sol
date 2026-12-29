@@ -83,6 +83,9 @@ contract WeightedStakingPool is Ownable, ReentrancyGuard, EIP712 {
 
     uint256 public totalRewards;
     uint256 public totalRewardsClaimed;
+    /// @notice Set on the first unstake; locks addRewards so later top-ups
+    ///         cannot change rewards of remaining stakers vs earlier claimants.
+    bool public rewardsLocked;
     uint256 public totalPenalized;
 
     mapping(address => StakeInfo) public stakes;
@@ -403,6 +406,7 @@ contract WeightedStakingPool is Ownable, ReentrancyGuard, EIP712 {
         info.weight = 0;
         totalStaked -= amount;
         totalRewardsClaimed += userReward;
+        rewardsLocked = true;
         claimedRewards[msg.sender] += userReward;
 
         stakingToken.safeTransfer(msg.sender, amount);
@@ -467,6 +471,7 @@ contract WeightedStakingPool is Ownable, ReentrancyGuard, EIP712 {
 
     /// @notice Fund the reward pool. Transfers USDC from caller into the contract.
     function addRewards(uint256 amount) external onlyOwner {
+        require(!rewardsLocked, "Rewards locked after first unstake");
         require(amount > 0, "Amount must be > 0");
         rewardToken.safeTransferFrom(msg.sender, address(this), amount);
         totalRewards += amount;
