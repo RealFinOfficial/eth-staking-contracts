@@ -1463,7 +1463,7 @@ document is unchanged; the rebalance logic and every valuation of the vault are 
 | File | What it is |
 |---|---|
 | `contracts/staking-v3/WeightedStakingPoolV3.sol` | SINCE 2026-12-10 the pool of Road to Mainnet Staking: the USDC reward by weight (rate = principal + loyalty bonus, x seconds), the early-withdrawal penalty and the weight forfeiture are back, without the signed multiplier; see "Road to Mainnet Staking" at the end of this item. Before that: the v3 pool, a SEPARATE MINIMAL contract (decision of 2026-11-10, below), UUPS, one ERC-7201 namespace (`real.staking.storage.WeightedStakingPoolV3`): it holds each wallet's $ASSET principal for the window and pays it back. A direct `stake(amount, deadline, signature)` behind the backend's EIP-712 `StakeVoucher(address user,uint256 nonce,uint256 deadline)` (domain `WeightedStakingPool` / `1`), `stakeFor(user, amount)` callable only by `migrator`, `withdraw(amount)` before the end (principal in full, FAIL-CLOSED `bonusVault.onEarlyExit(user)` after the state changes, before the transfer), `unstake()` / `emergencyUnstake()` after the end. No weight, no USDC reward, no penalty. Since 2026-11-12 a direct `stake` reserves the new-stake bonus in the bonus vault (`reserveStake`, route 4, fail closed; see below). Ownership two-step, `renounceOwnership` reverts |
-| `contracts/staking-v3/V3BonusVault.sol` | The transition bonus book, namespace `real.staking.storage.V3BonusVault`: one v3 reservation per user (written by the migrator's `reserve` and, since 2026-11-12, by the pool's `reserveStake`) and one LP reservation per tokenId with `BonusEscrow`'s semantics (moved and scaled down only on `onRebalance`, forfeited on `onUnstake` before the unlock, untouchable after). `onEarlyExit` (a v3 `withdraw` before the end) forfeits the whole v3 reservation (from 2026-11-12 to 2026-12-10 also every active LP reservation of the same user; since 2026-12-10 no LP reservation); since 2026-12-10 `reserve` also credits the pool (`creditBonus`); an LP `onUnstake` before the unlock forfeits only that LP reservation. Reserve now, fund later; three claims (`claim()` everything unlocked, `claimV3()` the v3 part, `claimLp(tokenId)` one LP part, 2026-11-12), each all or nothing for its call, `InsufficientFunds(requested, available)` when short; `recoverSurplus(to, amount)` above `totalReserved` only |
+| `contracts/staking-v3/V3BonusVault.sol` | The transition bonus book, namespace `real.staking.storage.V3BonusVault`: one v3 reservation per user (written by the migrator's `reserve` and, since 2026-11-12, by the pool's `reserveStake`) and one LP reservation per tokenId with `BonusEscrow`'s semantics (moved and scaled down only on `onRebalance`, under the escrow's share rule and refusal since 2026-12-29, forfeited on `onUnstake` before the unlock, untouchable after). `onEarlyExit` (a v3 `withdraw` before the end) forfeits the whole v3 reservation (from 2026-11-12 to 2026-12-10 also every active LP reservation of the same user; since 2026-12-10 no LP reservation); since 2026-12-10 `reserve` also credits the pool (`creditBonus`); an LP `onUnstake` before the unlock forfeits only that LP reservation. Reserve now, fund later; three claims (`claim()` everything unlocked, `claimV3()` the v3 part, `claimLp(tokenId)` one LP part, 2026-11-12), each all or nothing for its call, `InsufficientFunds(requested, available)` when short; `recoverSurplus(to, amount)` above `totalReserved` only |
 | `contracts/staking-v3/StakingMigrator.sol` | The one-call transition after the staker's own sw2 `unstake()`: `compound` (USDC swapped through SwapRouter02 under its own `TwapGuard`, 300 s / 953 ticks), `moveToLp` (one position on spot ± 6,932 ticks rounded outward, the adapter's `_campaignRange` math, staked through `vault.stakeFor`; the USDC leg valued at the 1,800 s mean tick, `OracleHistory`), `claimRestake`. Each checks an EIP-712 `TransitionVoucher` (domain `StakingMigrator` / `1`) and spends its per-user nonce before any token moves. Routes 1 and 2 behind `pauseCompound` (vault guardian or operator) / `unpauseCompound` (operator), born paused; route 3 never paused. Namespace `real.staking.storage.StakingMigrator` |
 | `contracts/staking-v3/interfaces/IStakingV3.sol` | The three cross-contract interfaces |
 
@@ -1638,9 +1638,27 @@ Tests: `test/forge/unit/{WeightedStakingPoolV3,V3BonusVault,StakingMigrator,Vaul
 I4 a claim (`claim`, `claimV3`, `claimLp`) pays exactly or the vault is short, I5 `totalLpReserved`
 equals the sum of open LP reservations, I6 an early exit forfeits exactly the user's active LP
 reservations, I7 a wrong `claimLp` reverts and changes nothing, I8 a direct stake reserves exactly
-`previewStakeBonus`), and `test/lp-staking/integration/StakingV3SepoliaFork.test.js`
+`previewStakeBonus`, I10 every LP move leaves 40 % or more in $ASSET at both prices, does what
+`previewLpRebalance` said, and a refused one changes nothing), and `test/lp-staking/integration/StakingV3SepoliaFork.test.js`
 (the three routes end to end on the real Sepolia Uniswap deployment, the timelock batch, the
 rebalance scaling, early-exit forfeiture, claims before and after funding).
+
+**The LP bonus on a rebalance (29 Dec 2026).** `V3BonusVault._scaled` applies the rule of
+`BonusEscrow` (item 18) to an active LP reservation, with the same figures and the same errors: at the
+pool's current tick and at its mean over `VALUATION_WINDOW` = 1800 s, at least `MIN_SHARE_BPS` = 40 % of
+the new position's value must be $ASSET (`BonusTokenShareTooLow`), the bonus becomes
+`amount × min(1, valueNew / valueOld)` with the smaller result, and a result at the mean that is lower
+than at the current tick by more than 1 % of the bonus is refused (`PriceNotSettled`). A refusal reverts
+the whole rebalance (the hook fails closed) and changes nothing; `unstake` never waits. Until then only
+the value counted, at the LP vault's own 300-second TWAP, whose window its operator can change.
+- The Uniswap pool is read through the LP vault (`vault.pool()`); `V3BonusVault.pool()` is the staking
+  pool. `_setVault` proves that it can serve the window (`OracleHistory.requireServes`). An upgrade of a
+  live proxy does not run `_setVault`, so check the live pool's cardinality (1,801 or more) before it.
+- The cases before the scaling are as they were: after the unlock the record is settled under the old id
+  and no oracle is read, a DEAD record is forfeited. `previewLpRebalance(tokenId, old, new)` answers what
+  `onRebalance` would do in each case and reverts with the same errors.
+- No reservation starts under 40 %: the migrator mints on 6,932 ticks each side of the spot tick.
+- No storage change.
 
 **Leaving v3 early forfeits both parts; one claim per part (business decision of the owner,
 2026-11-12; the LP half REPLACED on 2026-12-10, see "Road to Mainnet Staking" below: an early

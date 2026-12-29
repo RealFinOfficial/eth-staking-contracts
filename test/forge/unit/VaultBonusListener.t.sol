@@ -757,7 +757,7 @@ contract VaultBonusListenerTest is StakingV3Harness {
     /// @dev The listener's two hooks, measured from the caller. `onUnstake` runs inside the
     ///      allowance the vault forwards; `onRebalance` (fail closed since 2026-11-10, all the
     ///      remaining gas) is still held to the old figure as a cost regression guard. The
-    ///      rebalance one reads the vault's TWAP and values two positions.
+    ///      rebalance one reads the pool's current and mean ticks and values two positions at each.
     function test_HookGas_TheListenerFitsTheAllowance() public {
         uint256 tokenId = _join();
         (,,,,, int24 lower, int24 upper, uint128 liq,,,,) = mathNpm.positions(tokenId);
@@ -778,14 +778,15 @@ contract VaultBonusListenerTest is StakingV3Harness {
 
         console.log("listener onRebalance gas (caller-measured)", usedRebalance);
         console.log("listener onUnstake gas (caller-measured)", usedUnstake);
-        // The coverage build is unoptimized and instrumented (measured 180,550 there): it only has
-        // to stay inside the allowance; the optimized build has to leave half of it free.
+        // The optimized build has to leave half of the old allowance free. The coverage build is
+        // unoptimized and instrumented: its rebalance hook measures 269,970 since 2026-12-29 (two
+        // prices instead of one, 180,550 before), so it is held to a bound of its own.
         bool coverage = vm.isContext(VmSafe.ForgeContext.Coverage);
         // Held to the OLD fixed 250,000: Foundry prices gas by the pre-Glamsterdam schedule and
         // cannot reproduce EIP-8037 (audit notes item 20); the live vault forwards
         // `bonusListenerGas()` (default 1,000,000) and `scripts/measure-hook-gas.js` measures it.
         uint256 allowance = 250_000;
-        assertLt(usedRebalance, coverage ? allowance * 4 / 5 : allowance / 2, "rebalance hook inside the allowance");
+        assertLt(usedRebalance, coverage ? 300_000 : allowance / 2, "rebalance hook inside the allowance");
         assertLt(usedUnstake, allowance / 10, "unstake hook far inside the allowance");
     }
 }

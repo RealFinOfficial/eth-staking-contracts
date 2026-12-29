@@ -112,14 +112,14 @@ function bonusFor(value, bonusBps, minBonusAmount) {
   return bonus < BigInt(minBonusAmount) ? 0n : bonus;
 }
 
-/** The value-only scaling of `V3BonusVault`: min(amount, amount * new / old), zero when old is worth 0. */
+/** The value part of a rebalance at one price: min(amount, amount * new / old), zero when old is worth 0. */
 function scaledAmount(amount, valueOld, valueNew) {
   if (valueOld === 0n) return 0n;
   if (valueNew >= valueOld) return amount;
   return (amount * valueNew) / valueOld;
 }
 
-/** `BonusEscrow.MIN_SHARE_BPS`: the least share of a new position that must be the bonus token. */
+/** `BonusEscrow.MIN_SHARE_BPS` and `V3BonusVault.MIN_SHARE_BPS`: the least share of a new position that must be the bonus token. */
 const MIN_SHARE_BPS = 4_000n;
 
 /** The bonus token's share of a `{ liquidity, tickLower, tickUpper }` at `tick`, in bps, rounded down. */

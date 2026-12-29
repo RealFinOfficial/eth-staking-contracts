@@ -7,7 +7,10 @@ import {StakingV3Harness} from "../utils/StakingV3Harness.sol";
 import {V3BonusVault} from "../../../contracts/staking-v3/V3BonusVault.sol";
 import {WeightedStakingPoolV3} from "../../../contracts/staking-v3/WeightedStakingPoolV3.sol";
 import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonusEscrowHooks.sol";
+import {LPStakingVault} from "../../../contracts/lp-staking/LPStakingVault.sol";
+import {PositionValue} from "../../../contracts/lp-staking/libraries/PositionValue.sol";
 import {MockERC20Permit} from "../../../contracts/lp-staking/mocks/MockERC20Permit.sol";
+import {MockUniswapV3Pool} from "../../../contracts/lp-staking/mocks/MockUniswapV3Pool.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /**
@@ -15,7 +18,8 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
  *         reserves (the v3 one credits the pool's rate, 2026-12-10), a direct `stake` in the pool
  *         (its new-stake bonus, route 4), the pool's early exit (the v3 part only, decision of
  *         2026-12-10: no LP part), the vault's unstake and rebalance (with random value
- *         ratios), a `hold` step and a directed `claimHeld` step (the vault holds an id for its
+ *         ratios, ranges and price pairs), a `hold` step and a directed `claimHeld` step (the vault
+ *         holds an id for its
  *         user from then on, a mocked `stakerOf`, so the held pay path of `_lpClaimable` is
  *         fuzzed), the permissionless `reconcileLp` (it forfeits an active id the vault does not
  *         hold), clock warps, funding,
@@ -33,6 +37,9 @@ contract V3BonusVaultHandler is Test {
     address internal immutable owner;
     int24 internal immutable lower;
     int24 internal immutable upper;
+    /// @dev The LP vault's Uniswap pool, and its tick at the start (the middle of the range).
+    MockUniswapV3Pool internal immutable uniPool;
+    int24 internal immutable startTick;
 
     address[3] internal users;
     uint256 internal nextId = 1;
@@ -43,6 +50,11 @@ contract V3BonusVaultHandler is Test {
     uint256 public paid;
     uint256 public recovered;
     uint256 public scalingViolations;
+    /// @dev A move that left under 40 % $ASSET at either price, a hook that did not do what
+    ///      `previewLpRebalance` said, or a refused move that changed the record or a total.
+    uint256 public ruleViolations;
+    uint256 public lpMoves;
+    uint256 public lpRefusals;
     uint256 public shortClaimViolations;
     uint256 public overpayViolations;
     /// @dev An early exit changed an LP record (decision of 2026-12-10: it touches none).
@@ -102,6 +114,8 @@ contract V3BonusVaultHandler is Test {
         owner = owner_;
         lower = lower_;
         upper = upper_;
+        uniPool = MockUniswapV3Pool(address(LPStakingVault(vault_).pool()));
+        startTick = uniPool.twapTick();
         users = [makeAddr("u0"), makeAddr("u1"), makeAddr("u2")];
     }
 
@@ -249,23 +263,71 @@ contract V3BonusVaultHandler is Test {
         book.onUnstake(1 + idSeed % (nextId - 1));
     }
 
-    function rebalance(uint256 idSeed, uint128 oldL, uint128 newL) external {
+    /// @dev Any two prices up to 1,500 ticks from the start, the new range shifted by up to 2,000: the
+    ///      rule refuses the move or lets it through, and the preview says which beforehand.
+    function rebalance(uint256 idSeed, uint128 oldL, uint128 newL, int256 shiftSeed, int256 spotSeed, int256 meanSeed)
+        external
+    {
         if (nextId == 1) return;
         uint256 oldId = 1 + idSeed % (nextId - 1);
-        oldL = uint128(bound(oldL, 0, 1e22));
-        newL = uint128(bound(newL, 0, 1e22));
-        (, uint256 before,,,) = book.lpReservation(oldId);
-        uint256 newId = nextId++;
-        vm.prank(vault);
-        book.onRebalance(
-            oldId, newId, IBonusEscrowHooks.Snapshot(lower, upper, oldL), IBonusEscrowHooks.Snapshot(lower, upper, newL)
+        IBonusEscrowHooks.Snapshot memory o = IBonusEscrowHooks.Snapshot(lower, upper, uint128(bound(oldL, 0, 1e22)));
+        int24 shift = int24(bound(shiftSeed, -2_000, 2_000));
+        IBonusEscrowHooks.Snapshot memory n =
+            IBonusEscrowHooks.Snapshot(lower + shift, upper + shift, uint128(bound(newL, 0, 1e22)));
+        uniPool.setTicks(
+            startTick + int24(bound(spotSeed, -1_500, 1_500)), startTick + int24(bound(meanSeed, -1_500, 1_500))
         );
-        (address movedUser, uint256 moved,,,) = book.lpReservation(newId);
-        if (movedUser != address(0)) {
-            if (moved > before || moved > ceiling[oldId]) scalingViolations++;
-            ceiling[newId] = before;
-            oldIds.push(oldId);
+        _rebalance(oldId, o, n);
+    }
+
+    function _rebalance(uint256 oldId, IBonusEscrowHooks.Snapshot memory o, IBonusEscrowHooks.Snapshot memory n)
+        internal
+    {
+        (, uint256 before,,,) = book.lpReservation(oldId);
+        (bool allowed, uint256 expected, bytes memory reason) = _preview(oldId, o, n);
+        bytes32 state = _snapshot(oldId);
+        uint256 newId = nextId;
+        vm.prank(vault);
+        try book.onRebalance(oldId, newId, o, n) {
+            if (!allowed) ruleViolations++;
+            nextId++;
+            (address movedUser, uint256 moved,,,) = book.lpReservation(newId);
+            if (movedUser != address(0)) {
+                if (moved > before || moved > ceiling[oldId]) scalingViolations++;
+                if (moved != expected || _share(n, uniPool.currentTick()) < 4_000) ruleViolations++;
+                if (_share(n, uniPool.twapTick()) < 4_000) ruleViolations++;
+                ceiling[newId] = before;
+                oldIds.push(oldId);
+                lpMoves++;
+            } else {
+                (, uint256 left,,,) = book.lpReservation(oldId);
+                if (left != expected) ruleViolations++;
+            }
+        } catch (bytes memory err) {
+            if (allowed || keccak256(err) != keccak256(reason)) ruleViolations++;
+            if (_snapshot(oldId) != state) ruleViolations++;
+            lpRefusals++;
         }
+    }
+
+    function _preview(uint256 id, IBonusEscrowHooks.Snapshot memory o, IBonusEscrowHooks.Snapshot memory n)
+        internal
+        view
+        returns (bool allowed, uint256 expected, bytes memory reason)
+    {
+        try book.previewLpRebalance(id, o, n) returns (uint256, uint256 newAmount) {
+            return (true, newAmount, "");
+        } catch (bytes memory err) {
+            return (false, 0, err);
+        }
+    }
+
+    /// @dev The $ASSET share of a position at `tick`, in basis points.
+    function _share(IBonusEscrowHooks.Snapshot memory s, int24 tick) internal view returns (uint256) {
+        (uint256 value, uint256 held) = PositionValue.partsAt(
+            s.liquidity, s.tickLower, s.tickUpper, tick, LPStakingVault(vault).token0() == address(asset)
+        );
+        return value == 0 ? 0 : held * 10_000 / value;
     }
 
     /// @dev The vault HOLDS `id` for the record's user from now on (a mocked `stakerOf`), so an
@@ -529,6 +591,12 @@ contract V3BonusVaultInvariantsTest is StakingV3Harness {
     /// @dev I3: no rebalance raised a bonus above the amount it moved or the original reserve.
     function invariant_ScalingNeverRaisesABonus() public view {
         assertEq(handler.scalingViolations(), 0);
+    }
+
+    /// @dev I10: a move of an active record leaves 40 % or more in $ASSET at the current and the mean
+    ///      price, does exactly what `previewLpRebalance` said, and a refused one changes nothing.
+    function invariant_ARebalanceFollowsTheRuleAndItsPreview() public view {
+        assertEq(handler.ruleViolations(), 0);
     }
 
     /// @dev I4: a claim pays exactly `claimable`, and reverts only when the balance is short;

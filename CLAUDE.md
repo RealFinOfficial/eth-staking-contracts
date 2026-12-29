@@ -331,7 +331,11 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   `reserveLp(tokenId, user, amount, unlockAt)` (migrator only, never credited), `onEarlyExit(user)`
   (pool only: forfeits the WHOLE v3 reservation before the unlock and, since 2026-12-10, NO LP
   reservation), `onUnstake` / `onRebalance` (vault only,
-  `BonusEscrow` semantics: move + down-only scaling, forfeit before the unlock, no-op after),
+  `BonusEscrow` semantics: move + down-only scaling, forfeit before the unlock, no-op after; the same
+  rule on a rebalance since 2026-12-29: `BonusTokenShareTooLow` under 40 % $ASSET in the new position
+  and `PriceNotSettled` when only the trailing mean would cut over 1 %, at the current tick and the
+  30-minute mean of the LP vault's Uniswap pool; `previewLpRebalance(tokenId, old, new)` shows it
+  beforehand; a vault whose pool cannot serve the 30 minutes is refused by `setVault`),
   `fund(amount)` (anyone), `claim()` (the caller's unlocked v3 + LP amounts, all or nothing,
   `InsufficientFunds(requested, available)`), `recoverSurplus(to, amount)`, `setMigrator` /
   `setPool` / `setVault` (owner; `setVault` refused while `totalLpReserved() > 0`). No funding check

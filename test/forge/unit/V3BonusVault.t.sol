@@ -7,6 +7,7 @@ import {V3BonusVaultParent} from "../utils/V3BonusVaultParent.sol";
 import {V3BonusVaultAt5b1174c} from "../utils/V3BonusVaultAt5b1174c.sol";
 import {LPProxy} from "../../../contracts/lp-staking/deploy/LPProxy.sol";
 import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonusEscrowHooks.sol";
+import {OracleHistory} from "../../../contracts/lp-staking/libraries/OracleHistory.sol";
 import {PositionValue} from "../../../contracts/lp-staking/libraries/PositionValue.sol";
 import {IWeightedStakingPoolV3Bonus} from "../../../contracts/staking-v3/interfaces/IStakingV3.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
@@ -17,10 +18,11 @@ import {VmSafe} from "forge-std/Vm.sol";
 /**
  * @notice {V3BonusVault} as a book: every gate (who may reserve, report, fund, recover), every
  *         boundary (`now < unlockAt`, `balance >= amount`, `balance > totalReserved`) and the
- *         rebalance scaling, with hand-built snapshots valued at the math rung's TWAP.
+ *         rebalance rule (the 40 % share, the value, the refusal), with hand-built snapshots valued at
+ *         the math rung's current and mean ticks.
  *
  *  The book under test has `carol` as its migrator and `poolStub` as its pool, so both callers are
- *  plain pranks; its vault is the real math-rung vault, whose `previewTwap` the scaling reads.
+ *  plain pranks; its vault is the real math-rung vault, whose Uniswap pool the rule reads.
  *  `poolStub` carries a one-byte STOP code, so the book's `creditBonus` call to it (every
  *  {V3BonusVault-reserve}, 2026-12-10) succeeds without a pool behind it.
  */
@@ -52,6 +54,97 @@ contract V3BonusVaultTest is StakingV3Harness {
     function _value(uint128 liquidity) internal view returns (uint256) {
         (int24 lower, int24 upper) = _band(START_LOWER, START_UPPER);
         return PositionValue.valueAt(liquidity, lower, upper, _tk(PRICE_TICK), _assetIsToken0());
+    }
+
+    // Ranges and ticks below are written relative to PRICE_TICK, for $ASSET as token0.
+
+    function _at(int24 lower, int24 upper, uint128 liquidity)
+        internal
+        view
+        returns (IBonusEscrowHooks.Snapshot memory s)
+    {
+        (s.tickLower, s.tickUpper) = _band(PRICE_TICK + lower, PRICE_TICK + upper);
+        s.liquidity = liquidity;
+    }
+
+    function _setPrices(int24 current, int24 mean) internal {
+        mathPool.setTicks(_tk(PRICE_TICK + current), _tk(PRICE_TICK + mean));
+    }
+
+    function _shareAt(IBonusEscrowHooks.Snapshot memory s, int24 at) internal view returns (uint256) {
+        (uint256 value, uint256 held) =
+            PositionValue.partsAt(s.liquidity, s.tickLower, s.tickUpper, _tk(PRICE_TICK + at), _assetIsToken0());
+        return value == 0 ? 0 : held * 10_000 / value;
+    }
+
+    /// @dev What the value leaves of `amount` on a move from `_snap(L)` to `newer`, at one price.
+    function _byValue(uint256 amount, IBonusEscrowHooks.Snapshot memory newer, int24 at)
+        internal
+        view
+        returns (uint256)
+    {
+        IBonusEscrowHooks.Snapshot memory older = _snap(L);
+        int24 tick = _tk(PRICE_TICK + at);
+        uint256 vo = PositionValue.valueAt(older.liquidity, older.tickLower, older.tickUpper, tick, _assetIsToken0());
+        uint256 vn = PositionValue.valueAt(newer.liquidity, newer.tickLower, newer.tickUpper, tick, _assetIsToken0());
+        return vn >= vo ? amount : Math.mulDiv(amount, vn, vo);
+    }
+
+    function _tooLow(uint256 share, bool atMean) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(V3BonusVault.BonusTokenShareTooLow.selector, share, 4_000, atMean);
+    }
+
+    function _notSettled(int24 current, int24 mean) internal view returns (bytes memory) {
+        return abi.encodeWithSelector(
+            V3BonusVault.PriceNotSettled.selector, _tk(PRICE_TICK + current), _tk(PRICE_TICK + mean)
+        );
+    }
+
+    /// @dev The move of ID1 from `_snap(L)` and its preview are both refused with `reason`, and the
+    ///      record, both totals and the user's list stay as they were.
+    function _assertRefused(IBonusEscrowHooks.Snapshot memory newer, bytes memory reason) internal {
+        bytes32 before = _bookState();
+        vm.expectRevert(reason);
+        book.previewLpRebalance(ID1, _snap(L), newer);
+        vm.prank(address(mathVault));
+        vm.expectRevert(reason);
+        book.onRebalance(ID1, ID2, _snap(L), newer);
+        assertEq(_bookState(), before, "nothing changed");
+    }
+
+    /// @dev Moves ID1 to ID2: the preview answers exactly what the hook then does.
+    function _assertMoves(IBonusEscrowHooks.Snapshot memory older, IBonusEscrowHooks.Snapshot memory newer)
+        internal
+        returns (uint256 moved)
+    {
+        (, uint256 recorded,,,) = book.lpReservation(ID1);
+        (uint256 amount, uint256 newAmount) = book.previewLpRebalance(ID1, older, newer);
+        assertEq(amount, recorded, "the recorded amount");
+        vm.prank(address(mathVault));
+        book.onRebalance(ID1, ID2, older, newer);
+        (, moved,,,) = book.lpReservation(ID2);
+        assertEq(moved, newAmount, "exactly the previewed amount");
+        assertEq(book.totalLpReserved(), moved, "and that is what is owed");
+    }
+
+    function _assertPreview(uint256 id, IBonusEscrowHooks.Snapshot memory newer, uint256 amount, uint256 newAmount)
+        internal
+        view
+    {
+        (uint256 a, uint256 n) = book.previewLpRebalance(id, _snap(L), newer);
+        assertEq(a, amount, "the recorded amount");
+        assertEq(n, newAmount, "what a rebalance would leave");
+    }
+
+    function _bookState() internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(_record(ID1), _record(ID2), book.totalReserved(), book.totalLpReserved(), book.lpTokensOf(alice))
+        );
+    }
+
+    function _record(uint256 id) internal view returns (bytes32) {
+        (address user, uint256 amount, uint64 unlockAt, bool claimed, bool forfeited) = book.lpReservation(id);
+        return keccak256(abi.encode(user, amount, unlockAt, claimed, forfeited, book.lpSettled(id)));
     }
 
     function _reserveLp(uint256 id, address user, uint256 amount) internal {
@@ -152,6 +245,24 @@ contract V3BonusVaultTest is StakingV3Harness {
             abi.encodeWithSelector(V3BonusVault.BonusTokenNotInPool.selector, address(overture), token0, token1)
         );
         other.setVault(address(mathVault));
+    }
+
+    /// @dev The LP vault's Uniswap pool must serve the 30-minute mean now and forever, each half of
+    ///      {OracleHistory-requireServes} at its boundary.
+    function test_SetVault_RejectsAPoolThatCannotServeTheWindow() public {
+        V3BonusVault other = _deployBonusVault(address(asset), carol, poolStub, address(0));
+        mathPool.setObservationCardinality(1800);
+        vm.expectRevert(abi.encodeWithSelector(OracleHistory.CardinalityTooLow.selector, uint16(1800), 1801));
+        other.setVault(address(mathVault));
+
+        mathPool.setObservationCardinality(1801);
+        mathPool.setHistorySeconds(1799);
+        vm.expectRevert(abi.encodeWithSelector(OracleHistory.HistoryTooShort.selector, uint32(1800)));
+        other.setVault(address(mathVault));
+
+        mathPool.setHistorySeconds(1800);
+        other.setVault(address(mathVault));
+        assertEq(other.vault(), address(mathVault));
     }
 
     function test_SetVault_OrientsTheValuation() public {
@@ -620,6 +731,185 @@ contract V3BonusVaultTest is StakingV3Harness {
         assertEq(moved, address(0));
         assertTrue(book.lpSettled(ID1));
         assertEq(book.claimable(alice), BONUS, "settled: pays without the vault");
+    }
+
+    // ──────────────────────── onRebalance: the share, 40 % in ASSET ─
+
+    /// @dev USDC only, far under the price or right under it: refused at the current price, by the hook
+    ///      and by the preview alike, and nothing changes.
+    function test_OnRebalance_UsdcOnlyIsRefusedAndNothingIsLost() public {
+        assertEq(book.MIN_SHARE_BPS(), 4_000, "40 %");
+        assertEq(book.VALUATION_WINDOW(), 1800, "30 minutes");
+        _reserveLp(ID1, alice, BONUS);
+        _assertRefused(_at(-24_000, -12_000, L * 10), _tooLow(0, false));
+        _assertRefused(_at(-700, -513, L * 10), _tooLow(0, false));
+        _assertRefused(_at(-120, -1, L * 10), _tooLow(0, false));
+        _assertRefused(_snap(0), _tooLow(0, false)); // a new position worth nothing has no share
+    }
+
+    /// @dev The edge at the current price: just over 40 % keeps the whole bonus, just under is refused.
+    function test_OnRebalance_TheEdgeOfTheShare() public {
+        _reserveLp(ID1, alice, BONUS);
+        IBonusEscrowHooks.Snapshot memory enough = _at(-1_200, 830, L * 10);
+        IBonusEscrowHooks.Snapshot memory short = _at(-1_200, 770, L * 10);
+        assertGe(_shareAt(enough, 0), 4_000, "just over 40 %");
+        assertLt(_shareAt(short, 0), 4_000, "just under");
+        _assertRefused(short, _tooLow(_shareAt(short, 0), false));
+        assertEq(_assertMoves(_snap(L), enough), BONUS, "kept in full");
+    }
+
+    /// @dev Right after a fall a range around the price holds under 40 % only at the mean: refused with
+    ///      `atMeanPrice` true, and once the mean is there the same move keeps everything.
+    function test_OnRebalance_UnderTheShareOnlyAtTheMeanWaits() public {
+        _reserveLp(ID1, alice, BONUS);
+        IBonusEscrowHooks.Snapshot memory around = _at(-1_420, -580, L * 10);
+        _setPrices(-1_000, 0);
+        assertGe(_shareAt(around, -1_000), 4_000, "enough at the current price");
+        _assertRefused(around, _tooLow(_shareAt(around, 0), true));
+
+        _setPrices(-1_000, -1_000);
+        assertEq(_assertMoves(_snap(L), around), BONUS, "kept in full");
+    }
+
+    /// @dev After a rise, USDC right under the price is all ASSET at the mean: the current price refuses.
+    function test_OnRebalance_AfterARiseTheCurrentPriceRefuses() public {
+        _reserveLp(ID1, alice, BONUS);
+        _setPrices(400, 0);
+        IBonusEscrowHooks.Snapshot memory under = _at(100, 380, L * 10);
+        assertEq(_shareAt(under, 0), 10_000, "at the mean alone it would pass");
+        _assertRefused(under, _tooLow(0, false));
+    }
+
+    // ──────────────────────── onRebalance: the mean trails, wait ─
+
+    /// @dev At the mean the move would leave 1.17 % of the bonus less than at the current price: refused
+    ///      with both ticks, nothing changes, and once the mean is there the same move goes through.
+    function test_OnRebalance_AMeanThatTakesOverOnePercentMoreIsRefusedAndNothingIsLost() public {
+        _reserveLp(ID1, alice, BONUS);
+        _setPrices(800, 0);
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_000, 5_000, L / 3);
+        uint256 atCurrent = _byValue(BONUS, newer, 800);
+        assertGt(atCurrent - _byValue(BONUS, newer, 0), BONUS / 100, "over 1 % of the bonus apart");
+        _assertRefused(newer, _notSettled(800, 0));
+
+        _setPrices(800, 800);
+        assertEq(_assertMoves(_snap(L), newer), atCurrent, "the wait cost nothing");
+    }
+
+    /// @dev The edge, to the wei, on a bonus of 10,000 wei: a difference of exactly 1 % passes with the
+    ///      smaller result, one wei more is refused.
+    function test_OnRebalance_TheEdgeOfThePriceDifference() public {
+        _reserveLp(ID1, alice, 10_000);
+        _setPrices(800, 0);
+        IBonusEscrowHooks.Snapshot memory exact = _at(-1_000, 5_000, L * 286 / 1_000);
+        IBonusEscrowHooks.Snapshot memory over = _at(-1_000, 5_000, L * 289 / 1_000);
+        uint256 atMean = _byValue(10_000, exact, 0);
+        assertEq(_byValue(10_000, exact, 800) - atMean, 100, "exactly 1 %");
+        assertEq(_byValue(10_000, over, 800) - _byValue(10_000, over, 0), 101, "one wei more");
+        _assertRefused(over, _notSettled(800, 0));
+        assertEq(_assertMoves(_snap(L), exact), atMean, "the smaller of the two");
+    }
+
+    /// @dev Less than 1 % apart: no wait, the smaller result, here the mean's.
+    function test_OnRebalance_AMeanThatTakesUnderOnePercentMoreCutsToTheSmallerResult() public {
+        _reserveLp(ID1, alice, BONUS);
+        _setPrices(400, 0);
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_000, 5_000, L / 3);
+        uint256 atMean = _byValue(BONUS, newer, 0);
+        assertLt(atMean, _byValue(BONUS, newer, 400), "lower at the mean");
+        assertEq(_assertMoves(_snap(L), newer), atMean, "the smaller of the two");
+    }
+
+    /// @dev The other way round the current price gives the lower result: the same 1.17 % is no refusal.
+    function test_OnRebalance_ALowerResultAtTheCurrentPriceNeverWaits() public {
+        _reserveLp(ID1, alice, BONUS);
+        _setPrices(0, 800);
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_000, 5_000, L / 3);
+        uint256 atCurrent = _byValue(BONUS, newer, 0);
+        assertGt(_byValue(BONUS, newer, 800) - atCurrent, BONUS / 100, "over 1 % apart, the current price lower");
+        assertEq(_assertMoves(_snap(L), newer), atCurrent, "the smaller of the two");
+    }
+
+    /// @dev The window is the bonus vault's own 30 minutes: the LP vault's operator cannot shorten it.
+    function test_OnRebalance_IgnoresTheLpVaultsTwapParameters() public {
+        _reserveLp(ID1, alice, BONUS);
+        mathPool.setRecentTick(_tk(PRICE_TICK - 1_200), 300); // the 30-minute mean is 200 ticks down
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_000, 5_000, L / 3);
+        uint256 atMean = _byValue(BONUS, newer, -200);
+        (, uint256 atDefault) = book.previewLpRebalance(ID1, _snap(L), newer);
+        assertEq(atDefault, Math.min(atMean, _byValue(BONUS, newer, 0)), "the mean over 1,800 seconds");
+        mathVault.setTwapParams(3600, 953);
+        (, uint256 atLong) = book.previewLpRebalance(ID1, _snap(L), newer);
+        assertEq(atLong, atDefault, "an hour in the LP vault changes nothing");
+    }
+
+    /// @dev An active record needs the oracle, so the move fails closed without it.
+    function test_OnRebalance_AnActiveRecordFailsClosedWithTheOracleDown() public {
+        _reserveLp(ID1, alice, BONUS);
+        mathPool.setObserveReverts(true);
+        _assertRefused(_snap(L), abi.encodeWithSignature("Error(string)", "OLD"));
+    }
+
+    // ──────────────────────── previewLpRebalance ───────────────
+
+    /// @dev Value returned to the wallet reduces the bonus in proportion, more value never raises it, an
+    ///      old position worth nothing leaves zero: the preview says each before the hook does it.
+    function test_PreviewLpRebalance_IsWhatTheRebalanceDoes() public {
+        _reserveLp(ID1, alice, BONUS);
+        uint256 snapshot = vm.snapshotState();
+        assertEq(_assertMoves(_snap(L), _snap(L / 3)), Math.mulDiv(BONUS, _value(L / 3), _value(L)), "in proportion");
+        vm.revertToState(snapshot);
+        assertEq(_assertMoves(_snap(L), _snap(L * 5)), BONUS, "never more");
+        vm.revertToState(snapshot);
+        assertEq(_assertMoves(_snap(0), _snap(L)), 0, "nothing to carry");
+        vm.revertToState(snapshot);
+        book.previewLpRebalance(ID1, _snap(L), _snap(L / 3));
+        assertEq(book.totalLpReserved(), BONUS, "a view");
+    }
+
+    /// @dev Every record a rebalance would not scale is answered without the oracle: unknown, forfeited,
+    ///      matured, settled and claimed unchanged; dead zero, before and after the unlock.
+    function test_PreviewLpRebalance_OutsideTheRuleReadsNoOracle() public {
+        _reserveLp(ID1, alice, BONUS); // matures
+        _reserveLp(ID2, alice, BONUS); // dead
+        _reserveLp(ID3, alice, BONUS); // forfeited
+        _missedAt(ID2, 1);
+        vm.prank(address(mathVault));
+        book.onUnstake(ID3);
+        mathPool.setObserveReverts(true);
+        IBonusEscrowHooks.Snapshot memory usdcOnly = _at(-700, -513, L);
+
+        _assertPreview(999, usdcOnly, 0, 0);
+        _assertPreview(ID3, usdcOnly, 0, 0);
+        _assertPreview(ID2, usdcOnly, BONUS, 0);
+        vm.warp(UNLOCK);
+        _assertPreview(ID1, usdcOnly, BONUS, BONUS);
+        _assertPreview(ID2, usdcOnly, BONUS, 0);
+
+        vm.startPrank(address(mathVault));
+        book.onRebalance(ID1, 201, _snap(L), usdcOnly);
+        book.onRebalance(ID2, 202, _snap(L), usdcOnly);
+        vm.stopPrank();
+        assertTrue(book.lpSettled(ID1), "settled, as previewed: untouched");
+        (, uint256 dead,,, bool forfeited) = book.lpReservation(ID2);
+        assertEq(dead, 0, "forfeited, as previewed: zero");
+        assertTrue(forfeited);
+        _assertPreview(ID1, usdcOnly, BONUS, BONUS); // settled
+
+        book.fund(BONUS);
+        vm.prank(alice);
+        book.claimLp(ID1);
+        _assertPreview(ID1, usdcOnly, BONUS, BONUS); // claimed: the record keeps its paid amount
+    }
+
+    /// @dev With no LP vault linked no rebalance can be reported, so the preview changes nothing.
+    function test_PreviewLpRebalance_WithNoVaultLinkedIsUnchanged() public {
+        V3BonusVault unlinked = _deployBonusVault(address(asset), carol, poolStub, address(0));
+        vm.prank(carol);
+        unlinked.reserveLp(ID1, alice, BONUS, UNLOCK);
+        (uint256 amount, uint256 newAmount) = unlinked.previewLpRebalance(ID1, _snap(L), _snap(0));
+        assertEq(amount, BONUS);
+        assertEq(newAmount, BONUS);
     }
 
     function test_OnRebalance_KeepsTheOtherEntriesOfTheList() public {

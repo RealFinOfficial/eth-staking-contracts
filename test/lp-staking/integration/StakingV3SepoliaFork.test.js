@@ -648,7 +648,7 @@ RUN("staking v3 transition on a Sepolia fork", function () {
     const noSwap = { zeroForOne: true, amountIn: 0n, amountOutMin: 0n, amount0Min: 0n, amount1Min: 0n };
     expect(assetIsToken0, "the pair sorts in the LP_TOKEN_ORDER order").to.equal(!usdcFirst());
 
-    // The listener's own cost on the real pool (its `previewTwap` -> `observe`), as the vault
+    // The listener's own cost on the real pool (`slot0` and `observe`), as the vault
     // would send it: old = the live position, new = the same band at half the liquidity.
     const live = await npm.positions(bobTokenId);
     const snap = (liquidity) => ({ tickLower: live.tickLower, tickUpper: live.tickUpper, liquidity });

@@ -12,11 +12,13 @@ import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 
 import "../lp-staking/interfaces/IBonusEscrowHooks.sol";
+import "../lp-staking/interfaces/IUniswapV3Pool.sol";
+import "../lp-staking/libraries/OracleHistory.sol";
 import "../lp-staking/libraries/PositionValue.sol";
 import "./interfaces/IStakingV3.sol";
 
 /// @dev The LP-vault reads the bonus vault makes: its pool pair (to orient the valuation), its
-///      TWAP (to value a rebalanced position), exactly as `BonusEscrow` reads them, the staker of a
+///      Uniswap pool (to price a rebalance), exactly as `BonusEscrow` reads them, the staker of a
 ///      position, and when the vault's fail-open `onUnstake` notification to this contract was
 ///      first missed for a tokenId ({V3BonusVault-reconcileLp}, {V3BonusVault-claim}).
 interface IV3BonusLpVault {
@@ -28,10 +30,8 @@ interface IV3BonusLpVault {
 
     function token1() external view returns (address);
 
-    function previewTwap()
-        external
-        view
-        returns (int24 currentTick, int24 twapTick, int24 maxDeviationTicks, bool withinBounds);
+    /// @dev The LP vault's Uniswap V3 pool, not {V3BonusVault-pool}, which is the v3 staking pool.
+    function pool() external view returns (address);
 }
 
 /**
@@ -49,9 +49,13 @@ interface IV3BonusLpVault {
  *      the pool with `creditBonus(user, amount)` (fail closed), and the pool adds a direct stake's
  *      bonus itself before it calls {reserveStake}, which therefore does not call back.
  *    - the LP reservation of one position ({reserveLp}, the migrator only), keyed by the position's tokenId, with the
- *      exact semantics of `BonusEscrow`: the LP vault's {onRebalance} moves it to the new tokenId,
- *      scaled by min(1, valueNew / valueOld) at the vault's TWAP, so it never grows; the vault's
- *      {onUnstake} before the unlock forfeits it; after the unlock either hook SETTLES it
+ *      exact semantics of `BonusEscrow`: the LP vault's {onRebalance} moves it to the new tokenId
+ *      under the same two rules, at the pool's current price and at its mean over
+ *      {VALUATION_WINDOW}: at least {MIN_SHARE_BPS} (40 %) of the new position's value must be the
+ *      bonus token, else the rebalance is refused ({BonusTokenShareTooLow}); and the bonus is scaled
+ *      by min(1, valueNew / valueOld), the smaller result, so it never grows, or the rebalance is
+ *      refused ({PriceNotSettled}) when only the trailing mean would cut it by more than 1 %; the
+ *      vault's {onUnstake} before the unlock forfeits it; after the unlock either hook SETTLES it
  *      ({LpBonusSettled}: the user left or re-ranged after the unlock, the bonus is theirs) and
  *      touches nothing else. After its unlock an LP reservation pays only when it is SETTLED,
  *      MISSED-AFTER (the vault's `onUnstake` failed at or after the unlock) or still HELD by the
@@ -128,6 +132,16 @@ contract V3BonusVault is
     /// @notice The `route` of {BonusReserved} for the new-stake bonus of a direct v3 stake
     ///         ({reserveStake}). Routes 1, 2 and 3 are the migrator's (compound, join LP, restake).
     uint8 public constant ROUTE_STAKE = 4;
+
+    /// @notice The window whose mean tick prices both positions of a rebalance, in seconds, exactly as
+    ///         `BonusEscrow` does it. Read from the LP vault's Uniswap pool directly, so the vault's
+    ///         operator-tier `setTwapParams` has no say in it.
+    uint32 public constant VALUATION_WINDOW = 1800;
+
+    /// @notice The least share of its value a new position must hold in the bonus token, in basis
+    ///         points: 40 %. The migrator mints on the band of 6,932 ticks each side of the price, so
+    ///         no reservation starts under it.
+    uint256 public constant MIN_SHARE_BPS = 4_000;
 
     // ──────────────────────── Storage ──────────────────────────
 
@@ -229,6 +243,17 @@ contract V3BonusVault is
     /// @dev {claimLp} of a `tokenId` whose LP reservation belongs to `user`, not to `caller`.
     error NotLpReservationUser(uint256 tokenId, address caller, address user);
 
+    /// @dev The new position would hold `shareBps` of its value in the bonus token, under the
+    ///      `minShareBps` a position with an active LP reservation needs. `atMeanPrice` false: at the
+    ///      current price, so another range is needed. True: the range is fine now but not yet at the
+    ///      pool's mean, so the price has just fallen; the same call passes once the mean has caught up.
+    error BonusTokenShareTooLow(uint256 shareBps, uint256 minShareBps, bool atMeanPrice);
+
+    /// @dev At the pool's mean tick the value alone would leave over 1 % of the bonus less than at the
+    ///      current tick: the price has moved and the mean still trails it. The rebalance is refused and
+    ///      not cut; the same call passes once the mean has caught up.
+    error PriceNotSettled(int24 currentTick, int24 meanTick);
+
     // ──────────────────────── Modifiers ────────────────────────
 
     modifier onlyMigrator() {
@@ -257,7 +282,7 @@ contract V3BonusVault is
      * @param pool_ The `WeightedStakingPoolV3` proxy (the {onEarlyExit} and {reserveStake} caller,
      *        and the pool {reserve} credits with `creditBonus`).
      * @param vault_ The `LPStakingVault` proxy (the {onUnstake} / {onRebalance} caller). Its pool
-     *        must hold `bonusToken_`.
+     *        must hold `bonusToken_` and serve the mean over {VALUATION_WINDOW}.
      */
     function initialize(address owner_, address bonusToken_, address migrator_, address pool_, address vault_)
         external
@@ -340,6 +365,34 @@ contract V3BonusVault is
         for (uint256 i = 0; i < ids.length; ++i) {
             amount += _lpClaimable($, ids[i]);
         }
+    }
+
+    /**
+     * @notice What a rebalance would leave of the LP reservation of `tokenId`, at the pool's prices now.
+     * @param tokenId The staked position.
+     * @param old_ The position as it stands (range and liquidity, from the position manager).
+     * @param new_ The range the holder chose and the liquidity the mint would produce.
+     * @return amount The LP reservation as recorded.
+     * @return newAmount The LP reservation after the move; zero means it would be forfeited for good.
+     * @dev For a site to show before the wallet signs. A rebalance does not change the amount of a
+     *      record that is claimed, forfeited, settled or past its unlock, so both figures are then the
+     *      recorded amount (also while no LP vault is linked, which reports no rebalance); a DEAD record
+     *      it forfeits, so `newAmount` is zero. No oracle is read in these cases.
+     *      Reverts with {BonusTokenShareTooLow} or {PriceNotSettled} when the rebalance would, so a
+     *      site can tell the holder before the wallet signs: pick another range, or wait. An
+     *      estimate: {onRebalance} reads the current tick after the rebalance's own swap.
+     */
+    function previewLpRebalance(uint256 tokenId, Snapshot calldata old_, Snapshot calldata new_)
+        external
+        view
+        returns (uint256 amount, uint256 newAmount)
+    {
+        V3BonusVaultStorage storage $ = _bonusStorage();
+        LpReservation storage r = $.lpReservations[tokenId];
+        amount = r.amount;
+        if (!_isOpen(r) || $.lpSettled[tokenId] || $.vault == address(0)) return (amount, amount);
+        if (_isDead(r, _missedAt($, tokenId))) return (amount, 0);
+        newAmount = _isActive(r) ? _scaled(amount, old_, new_) : amount;
     }
 
     // ──────────────────────── Migrator functions ───────────────
@@ -429,9 +482,10 @@ contract V3BonusVault is
     }
 
     /// @inheritdoc IBonusEscrowHooks
-    /// @dev Before the unlock: moves and scales, except a DEAD record (an early exit whose forfeit
-    ///      was missed, then a re-stake of the same NFT), which is forfeited. After it: settles,
-    ///      or forfeits a dead record.
+    /// @dev Before the unlock: moves and scales ({_scaled}; {BonusTokenShareTooLow} and
+    ///      {PriceNotSettled} refuse the whole rebalance), except a DEAD record (an early exit whose
+    ///      forfeit was missed, then a re-stake of the same NFT), which is forfeited. After it:
+    ///      settles, or forfeits a dead record.
     function onRebalance(uint256 oldTokenId, uint256 newTokenId, Snapshot calldata old_, Snapshot calldata new_)
         external
         onlyVault
@@ -686,7 +740,8 @@ contract V3BonusVault is
     }
 
     /// @dev Zero switches the LP side off (every hook call is then rejected). A non-zero vault must
-    ///      trade the bonus token, which fixes the valuation's orientation.
+    ///      trade the bonus token, which fixes the valuation's orientation, and its Uniswap pool must
+    ///      serve the mean over {VALUATION_WINDOW} now and forever ({OracleHistory-requireServes}).
     function _setVault(address vault_) private {
         V3BonusVaultStorage storage $ = _bonusStorage();
         if (vault_ != address(0)) {
@@ -695,6 +750,7 @@ contract V3BonusVault is
             address token1_ = IV3BonusLpVault(vault_).token1();
             if (token != token0_ && token != token1_) revert BonusTokenNotInPool(token, token0_, token1_);
             $.bonusIsToken0 = token == token0_;
+            OracleHistory.requireServes(IUniswapV3Pool(IV3BonusLpVault(vault_).pool()), VALUATION_WINDOW);
         }
         emit VaultSet($.vault, vault_);
         $.vault = vault_;
@@ -715,8 +771,8 @@ contract V3BonusVault is
     }
 
     /// @dev When the vault first missed its `onUnstake` notification for `tokenId` (zero = never).
-    ///      Called only inside the two vault hooks ({onlyVault}), so `$.vault` is the caller and
-    ///      never zero there.
+    ///      Called inside the two vault hooks ({onlyVault}), where `$.vault` is the caller and never
+    ///      zero, and by {previewLpRebalance} after its own check for zero.
     function _missedAt(V3BonusVaultStorage storage $, uint256 tokenId) private view returns (uint64) {
         return IV3BonusLpVault($.vault).listenerMissedAt(tokenId);
     }
@@ -760,17 +816,36 @@ contract V3BonusVault is
         return r.amount;
     }
 
-    /// @dev `BonusEscrow._scaled`, verbatim in meaning: the reservation times min(1, valueNew /
-    ///      valueOld), both positions valued at the vault's TWAP in the bonus token.
+    /// @dev `BonusEscrow._scaled`, verbatim in meaning: the share rule and the value scaling, at the
+    ///      current tick of the LP vault's Uniswap pool and at its mean tick over {VALUATION_WINDOW};
+    ///      the smaller amount. The current price is checked first, so the error says "another range"
+    ///      before it says "wait". The OLD position counts with its value only: its mix is the
+    ///      market's doing and not the holder's.
+    ///      When the mean's result is lower than the current one by more than 1 % of `amount`, the move
+    ///      is refused ({PriceNotSettled}). A lower result at the current tick is never refused for that.
     function _scaled(uint256 amount, Snapshot calldata old_, Snapshot calldata new_) private view returns (uint256) {
         V3BonusVaultStorage storage $ = _bonusStorage();
-        (, int24 twapTick,,) = IV3BonusLpVault($.vault).previewTwap();
+        IUniswapV3Pool lpPool = IUniswapV3Pool(IV3BonusLpVault($.vault).pool());
         bool inToken0 = $.bonusIsToken0;
+        (, int24 currentTick,,,,,) = lpPool.slot0();
+        int24 meanTick = OracleHistory.meanTick(lpPool, VALUATION_WINDOW);
+        uint256 atCurrent = _movedAt(amount, old_, new_, currentTick, inToken0, false);
+        uint256 atMean = _movedAt(amount, old_, new_, meanTick, inToken0, true);
+        // The mean trails a move, and it alone would take more than 1 % of the bonus: wait, do not cut.
+        if (atMean < atCurrent && atCurrent - atMean > amount / 100) revert PriceNotSettled(currentTick, meanTick);
+        return Math.min(atCurrent, atMean);
+    }
 
-        uint256 valueOld = PositionValue.valueAt(old_.liquidity, old_.tickLower, old_.tickUpper, twapTick, inToken0);
-        if (valueOld == 0) return 0;
-        uint256 valueNew = PositionValue.valueAt(new_.liquidity, new_.tickLower, new_.tickUpper, twapTick, inToken0);
-        if (valueNew >= valueOld) return amount;
-        return Math.mulDiv(amount, valueNew, valueOld);
+    function _movedAt(
+        uint256 amount,
+        Snapshot calldata old_,
+        Snapshot calldata new_,
+        int24 tick,
+        bool inToken0,
+        bool atMeanPrice
+    ) private pure returns (uint256 newAmount) {
+        uint256 shareBps;
+        (newAmount, shareBps) = PositionValue.moveAt(amount, old_, new_, tick, inToken0);
+        if (shareBps < MIN_SHARE_BPS) revert BonusTokenShareTooLow(shareBps, MIN_SHARE_BPS, atMeanPrice);
     }
 }

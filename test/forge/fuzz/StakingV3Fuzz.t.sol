@@ -5,13 +5,14 @@ import {StakingV3Harness} from "../utils/StakingV3Harness.sol";
 import {StakingMigrator} from "../../../contracts/staking-v3/StakingMigrator.sol";
 import {V3BonusVault} from "../../../contracts/staking-v3/V3BonusVault.sol";
 import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonusEscrowHooks.sol";
+import {PositionValue} from "../../../contracts/lp-staking/libraries/PositionValue.sol";
 import {TickMath} from "../../../contracts/lp-staking/libraries/TickMath.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /**
  * @notice Property fuzzing of the staking v3 math: the rebalance scaling never raises a bonus, the
  *         route bonuses are exactly their rate of the bonus base (the compound's bought part at
- *         most at its TWAP value), every v3.0 bonus is zero or its full rate on either side of
+ *         most at its TWAP value), a rebalance is refused or keeps at least 40 % $ASSET, every v3.0 bonus is zero or its full rate on either side of
  *         the 30-day cutoff (direct stake and all three routes), the USDC valuation is monotonic,
  *         the recommended band always contains the +-6,932-tick band on the spacing grid, and
  *         (2026-12-10) the early-withdrawal penalty is the straight line and the forfeited weight
@@ -28,7 +29,7 @@ contract StakingV3FuzzTest is StakingV3Harness {
 
     function testFuzz_Scaling_NeverAboveTheOriginal(uint128 oldL, uint128 newL, uint256 amount) public {
         oldL = uint128(bound(oldL, 0, 1e24));
-        newL = uint128(bound(newL, 0, 1e24));
+        newL = uint128(bound(newL, 1e6, 1e24)); // a new position worth nothing is refused, not scaled
         amount = bound(amount, 1, 1e30);
         vm.prank(carol);
         book.reserveLp(1, alice, amount, uint64(block.timestamp + 1));
@@ -36,13 +37,75 @@ contract StakingV3FuzzTest is StakingV3Harness {
         IBonusEscrowHooks.Snapshot memory o =
             IBonusEscrowHooks.Snapshot(_lo(START_LOWER, START_UPPER), _hi(START_LOWER, START_UPPER), oldL);
         IBonusEscrowHooks.Snapshot memory n =
-            IBonusEscrowHooks.Snapshot(_lo(R1_LOWER, R1_UPPER), _hi(R1_LOWER, R1_UPPER), newL);
+            IBonusEscrowHooks.Snapshot(_lo(R2_LOWER, R2_UPPER), _hi(R2_LOWER, R2_UPPER), newL);
         vm.prank(address(mathVault));
         book.onRebalance(1, 2, o, n);
 
         (, uint256 moved,,,) = book.lpReservation(2);
         assertLe(moved, amount, "a rebalance never raises the bonus");
         assertEq(book.totalReserved(), moved, "the book tracks the moved amount");
+    }
+
+    /// @dev Any range, any two prices: the move is refused (under 40 % $ASSET at either price, or the
+    ///      mean alone would take over 1 % more) and nothing changes, or it leaves the smaller value
+    ///      result. `previewLpRebalance` answers the same in every case.
+    function testFuzz_Scaling_RefusedOrAtLeastFortyPercentAtBothPrices(
+        int256 meanSeed,
+        int256 spotSeed,
+        int256 lowerSeed,
+        uint256 widthSeed,
+        uint256 liquiditySeed
+    ) public {
+        int24 mean = _tk(PRICE_TICK + int24(bound(meanSeed, -3_000, 3_000)));
+        int24 spot = _tk(PRICE_TICK + int24(bound(spotSeed, -3_000, 3_000)));
+        int24 lower = PRICE_TICK + int24(bound(lowerSeed, -10_000, 5_000));
+        int24 upper = lower + int24(int256(bound(widthSeed, 1, 15_000)));
+        IBonusEscrowHooks.Snapshot memory n =
+            IBonusEscrowHooks.Snapshot(_lo(lower, upper), _hi(lower, upper), uint128(bound(liquiditySeed, 0, 2e20)));
+        mathPool.setTicks(spot, mean);
+        vm.prank(carol);
+        book.reserveLp(1, alice, 100e18, uint64(block.timestamp + 1));
+
+        (uint256 atSpot, uint256 shareSpot) = _leftAt(n, spot);
+        (uint256 atMean, uint256 shareMean) = _leftAt(n, mean);
+        bytes memory reason;
+        if (shareSpot < 4_000) {
+            reason = abi.encodeWithSelector(V3BonusVault.BonusTokenShareTooLow.selector, shareSpot, 4_000, false);
+        } else if (shareMean < 4_000) {
+            reason = abi.encodeWithSelector(V3BonusVault.BonusTokenShareTooLow.selector, shareMean, 4_000, true);
+        } else if (atSpot > atMean + 1e18) {
+            reason = abi.encodeWithSelector(V3BonusVault.PriceNotSettled.selector, spot, mean);
+        }
+
+        if (reason.length != 0) vm.expectRevert(reason);
+        (, uint256 previewed) = book.previewLpRebalance(1, _older(), n);
+        vm.prank(address(mathVault));
+        if (reason.length != 0) vm.expectRevert(reason);
+        book.onRebalance(1, 2, _older(), n);
+
+        (, uint256 amount,,,) = book.lpReservation(reason.length != 0 ? 1 : 2);
+        assertEq(amount, reason.length != 0 ? 100e18 : Math.min(atSpot, atMean), "whole, or the smaller result");
+        assertEq(book.totalLpReserved(), amount, "and that is what is owed");
+        if (reason.length == 0) assertEq(previewed, amount, "as previewed");
+    }
+
+    function _older() internal view returns (IBonusEscrowHooks.Snapshot memory) {
+        return IBonusEscrowHooks.Snapshot(_lo(START_LOWER, START_UPPER), _hi(START_LOWER, START_UPPER), 1e20);
+    }
+
+    /// @dev What the value leaves of 100 $ASSET at `tick`, and the $ASSET share, written out beside the
+    ///      contract.
+    function _leftAt(IBonusEscrowHooks.Snapshot memory n, int24 tick)
+        internal
+        view
+        returns (uint256 left, uint256 share)
+    {
+        IBonusEscrowHooks.Snapshot memory o = _older();
+        uint256 vo = PositionValue.valueAt(o.liquidity, o.tickLower, o.tickUpper, tick, _assetIsToken0());
+        (uint256 vn, uint256 held) =
+            PositionValue.partsAt(n.liquidity, n.tickLower, n.tickUpper, tick, _assetIsToken0());
+        left = vn >= vo ? 100e18 : Math.mulDiv(100e18, vn, vo);
+        share = vn == 0 ? 0 : Math.mulDiv(held, 10_000, vn);
     }
 
     function testFuzz_Compound_BonusIsTheRateOfTheStake(uint256 principal, uint256 reward, uint16 bps) public {
