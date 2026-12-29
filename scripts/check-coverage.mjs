@@ -49,6 +49,14 @@ import {pathToFileURL} from "node:url";
 // `stable`. Bump the pin and this string together, never one alone.
 export const PINNED_BASIS = "forge-1.7-ir-minimum";
 
+// ── Pinned floors, re-measured 2026-12-29 (the bonus on a rebalance: the 40 % share and the refusal) ──
+//    BonusEscrow lines 120 -> 129 (126 hit), branches 26 unchanged in number: the pool and its window
+//    in the constructor, `previewRebalance`, `_scaled` at two ticks and `_movedAt`.
+//    PositionValue lines 4 -> 15 (15 hit), branches 0 -> 2 (2): `partsAt` and `moveAt`.
+//    V3BonusVault lines 257 -> 270 (267 hit), branches 45 -> 47 (47): the same `_scaled` and `_movedAt`,
+//    `previewLpRebalance`, the pool check in `_setVault`. Every new line and branch is hit; the three
+//    unhit lines of each contract are the same `--ir-minimum` artefacts as before (the namespace
+//    accessor, `_disableInitializers`, `__Ownable2Step_init`).
 // ── Pinned floors, re-measured 2026-12-10, third time (`payoutStarted`, security re-check) ──
 //    WeightedStakingPoolV3 lines 367 -> 370 (350 hit), branches 102 (35) unchanged: the flag written
 //    by every payout and its view; all 3 new lines are hit.
@@ -237,7 +245,7 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 // | file                        | lines             | branches        |
 // |-----------------------------|-------------------|-----------------|
 // | ApeBondPositionAdapter.sol  | 100.00% (189/189) | 100.00% (43/43) |
-// | BonusEscrow.sol             |  97.50% (117/120) | 100.00% (26/26) |
+// | BonusEscrow.sol             |  97.67% (126/129) | 100.00% (26/26) |
 // | LPStakingVault.sol          |  98.09% (205/209) | 100.00% (37/37) |
 // | LPZapper.sol                |  96.08% (98/102)  | 100.00% (20/20) |
 // | RewardsDistributor.sol      |  97.87% (138/141) | 100.00% (22/22) |
@@ -247,7 +255,7 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 // | libraries/OracleHistory.sol | 100.00% (19/19)   | 100.00% (4/4)   |
 // | libraries/TickMath.sol      | 100.00% (25/25)   | 100.00% (21/21) |
 // | libraries/LiquidityAmounts.sol | 100.00% (15/15) | 100.00% (7/7)  |
-// | libraries/PositionValue.sol | 100.00% (4/4)     | (0/0 — the ternary is not instrumented) |
+// | libraries/PositionValue.sol | 100.00% (15/15)   | 100.00% (2/2)   |
 // | deploy/LPTimelock.sol       | 100.00% (51/51)   | 100.00% (15/15) |
 //
 // Branch coverage is 100% on all thirteen files, so every branch floor is the ceiling: one newly
@@ -304,17 +312,17 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 // than a gap (line numbers as of lane 2: the vault's moved with the allowlist). Each is a call site, an assembly body, an empty OZ initializer or a jump whose effect is
 // asserted by a test that passes in the same run; the inlined site simply loses its mapping:
 //
-//   * the ERC-7201 accessor bodies `$.slot := …` — `LPStakingVault.sol:220`, `BonusEscrow.sol:205`,
+//   * the ERC-7201 accessor bodies `$.slot := …` — `LPStakingVault.sol:220`, `BonusEscrow.sol:250`,
 //     `LPZapper.sol:147`, `RewardsDistributor.sol:168`, `LPEpochRegistry.sol:93`,
 //     `TokenOverture.sol:90`, `libraries/TwapGuard.sol:126`; every getter reaches them and each
 //     file's `test_Storage_*` test reads the pinned slot directly.
 //   * `_disableInitializers();` in each implementation constructor — `LPStakingVault.sol:425`,
-//     `BonusEscrow.sol:269`,
+//     `BonusEscrow.sol:322`,
 //     `LPZapper.sol:257`, `RewardsDistributor.sol:215`, `LPEpochRegistry.sol:112`,
 //     `TokenOverture.sol:98`; each `test_Constructor_DisablesTheImplementationsInitializers`
 //     proves it ran.
 //   * the empty OpenZeppelin initializers — `__Ownable2Step_init();` at
-//     `LPStakingVault.sol:456`, `BonusEscrow.sol:285`, `LPZapper.sol:276`, `RewardsDistributor.sol:243`,
+//     `LPStakingVault.sol:456`, `BonusEscrow.sol:338`, `LPZapper.sol:276`, `RewardsDistributor.sol:243`,
 //     `LPEpochRegistry.sol:120`, `TokenOverture.sol:117`, and `__ERC20Burnable_init();` at
 //     `TokenOverture.sol:114` — kept because the upgrades plugin validates the parent-initializer
 //     chain.
@@ -331,7 +339,7 @@ export const PER_FILE_FLOORS = {
     branches: {found: 43, minHit: 43},
   },
   "contracts/lp-staking/BonusEscrow.sol": {
-    lines: {found: 120, minHit: 117},
+    lines: {found: 129, minHit: 126},
     branches: {found: 26, minHit: 26},
   },
   "contracts/lp-staking/LPStakingVault.sol": {
@@ -371,8 +379,8 @@ export const PER_FILE_FLOORS = {
     branches: {found: 11, minHit: 11},
   },
   "contracts/lp-staking/libraries/PositionValue.sol": {
-    lines: {found: 4, minHit: 4},
-    branches: {found: 0, minHit: 0},
+    lines: {found: 15, minHit: 15},
+    branches: {found: 2, minHit: 2},
   },
   "contracts/lp-staking/deploy/LPTimelock.sol": {
     lines: {found: 51, minHit: 51},
@@ -383,8 +391,8 @@ export const PER_FILE_FLOORS = {
     branches: {found: 102, minHit: 35},
   },
   "contracts/staking-v3/V3BonusVault.sol": {
-    lines: {found: 257, minHit: 254},
-    branches: {found: 45, minHit: 45},
+    lines: {found: 270, minHit: 267},
+    branches: {found: 47, minHit: 47},
   },
   "contracts/staking-v3/StakingMigrator.sol": {
     lines: {found: 179, minHit: 172},
