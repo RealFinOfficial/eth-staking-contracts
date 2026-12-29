@@ -202,6 +202,46 @@ describe("deploy-staking-v3.js: the transition receiver", function () {
     expect(upgrade.args[1]).to.equal(w.migrator.interface.encodeFunctionData("initializeTransition", [addresses.receiver]));
   });
 
+  // V3BonusVault.initialize refuses a pool that cannot serve the 30-minute mean, after the staking
+  // contract is already deployed and recorded. The script asks the pool before it sends anything.
+  describe("the pool oracle, before the first transaction", function () {
+    let uniPool;
+
+    beforeEach(async function () {
+      uniPool = await ethers.getContractAt("MockUniswapV3Pool", await w.vault.pool());
+    });
+
+    async function refused(pattern) {
+      const nonce = await ethers.provider.getTransactionCount(w.owner.address);
+      await expect(script.deployStakingV3({ config, deployer: w.owner })).to.be.rejectedWith(pattern);
+      expect(await ethers.provider.getTransactionCount(w.owner.address), "nothing was sent").to.equal(nonce);
+      expect(fs.existsSync(path.join(scratch, "deployments.json")), "nothing was recorded").to.equal(false);
+    }
+
+    it("refuses a pool with too few slots, naming the pool, its cardinality and the needed one", async function () {
+      const address = await uniPool.getAddress();
+      for (const slots of [301, 1800]) {
+        await uniPool.setObservationCardinality(slots);
+        await refused(new RegExp(`pool ${address} has ${slots} observation slots.*needs at least 1801.*nothing was sent`, "s"));
+      }
+    });
+
+    it("refuses a pool whose history is shorter than 30 minutes", async function () {
+      await uniPool.setObservationCardinality(1801);
+      await uniPool.setHistorySeconds(1799);
+      await refused(/observe\(\[1800, 0\]\) reverts.*nothing was sent/s);
+    });
+
+    it("deploys at exactly 1,801 slots and 1,800 seconds, and does not ask again for a recorded set", async function () {
+      await uniPool.setObservationCardinality(1801);
+      await uniPool.setHistorySeconds(1800);
+      const first = await script.deployStakingV3({ config, deployer: w.owner });
+      await uniPool.setObservationCardinality(301);
+      const again = await script.deployStakingV3({ config, deployer: w.owner });
+      expect(again.addresses).to.deep.equal(first.addresses);
+    });
+  });
+
   it("refuses to relink a migrator already linked to another receiver", async function () {
     const addresses = {
       pool: await w.poolV3.getAddress(),

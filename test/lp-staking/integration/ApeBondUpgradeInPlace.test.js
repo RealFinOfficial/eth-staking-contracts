@@ -52,6 +52,7 @@ describe("ApeBond activated on a live, mainnet-shaped stack (lane-1 vault)", fun
   let vault, escrow, adapter, timelock, asset, nfpm;
   let stakedTokenId, implBefore, distributorImplBefore;
   let activation;
+  const oracleRefusals = [];
 
   const implementationOf = async (proxy) =>
     ethers.getAddress("0x" + (await provider.getStorage(proxy, ERC1967_IMPLEMENTATION_SLOT)).slice(-40));
@@ -111,18 +112,26 @@ describe("ApeBond activated on a live, mainnet-shaped stack (lane-1 vault)", fun
     await world.runOk("apebond-rehearsal.js", world.baseEnv({ LP_REHEARSAL_PHASE: "caller" }));
     callerAddr = readRecord().caller;
 
-    // 3. the activation
-    activation = await withTimePump(provider, () =>
-      world.runOk(
-        "deploy-apebond.js",
-        apebondEnv({
-          LP_APEBOND_BONUS_TOKEN: world.assetAddr,
-          LP_APEBOND_SOULZAP_CALLERS: callerAddr,
-          LP_APEBOND_ASSERT_POSITIONS: String(stakedTokenId),
-          ...CAMPAIGN,
-        })
-      )
-    );
+    // 3. the activation, first on a pool that cannot serve the escrow's 30-minute mean
+    const activationEnv = apebondEnv({
+      LP_APEBOND_BONUS_TOKEN: world.assetAddr,
+      LP_APEBOND_SOULZAP_CALLERS: callerAddr,
+      LP_APEBOND_ASSERT_POSITIONS: String(stakedTokenId),
+      ...CAMPAIGN,
+    });
+    async function refusedRun() {
+      const nonce = await provider.getTransactionCount(w.deployer.address, "latest");
+      const result = await world.run("deploy-apebond.js", activationEnv);
+      const sent = (await provider.getTransactionCount(w.deployer.address, "latest")) - nonce;
+      oracleRefusals.push({ code: result.code, output: result.stderr + result.stdout, sent });
+    }
+    await chain.send(world.pool.setObservationCardinality(301));
+    await refusedRun();
+    await chain.send(world.pool.setObservationCardinality(1801));
+    await chain.send(world.pool.setHistorySeconds(1799));
+    await refusedRun();
+    await chain.send(world.pool.setHistorySeconds(1800));
+    activation = await withTimePump(provider, () => world.runOk("deploy-apebond.js", activationEnv));
     escrowAddr = world.entry("BonusEscrow").address;
     adapterAddr = world.entry("ApeBondPositionAdapter").address;
     escrow = await world.contractAt("BonusEscrow", escrowAddr);
@@ -140,6 +149,21 @@ describe("ApeBond activated on a live, mainnet-shaped stack (lane-1 vault)", fun
       expect(lane1.interface.getFunction("setBonusEscrow")).to.not.equal(null);
       expect(lane1.interface.getFunction("setStakeOperator")).to.equal(null);
       expect(activation.stdout).to.include("The live vault implementation does NOT have the ApeBond route");
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────
+  describe("0b. deploy-apebond.js on a pool that cannot serve 30 minutes", function () {
+    it("stopped before its first transaction, naming the pool, its cardinality and the needed one", async function () {
+      const poolAddr = await world.pool.getAddress();
+      const [slots, history] = oracleRefusals;
+      expect(slots.code).to.not.equal(0);
+      expect(slots.output).to.match(
+        new RegExp(`pool ${poolAddr} has 301 observation slots.*needs at least 1801.*nothing was sent`, "s")
+      );
+      expect(history.code).to.not.equal(0);
+      expect(history.output).to.match(/observe\(\[1800, 0\]\) reverts.*nothing was sent/s);
+      expect([slots.sent, history.sent], "not one transaction was sent").to.deep.equal([0, 0]);
     });
   });
 

@@ -5,6 +5,7 @@ const path = require("path");
 const hre = require("hardhat");
 const pools = require("./lib/pools");
 const { deployProxyPair } = require("./lib/proxies");
+const { BONUS_VALUATION_WINDOW, requireVaultPoolServes } = require("./lib/oracle");
 const lpTimelock = require("./lp-timelock");
 
 // Deploys the staking v3 campaign beside a LIVE LP stack: the three UUPS proxies
@@ -413,12 +414,16 @@ async function checkRecordedPool(address, config) {
 }
 
 /**
- * Steps 2-4. Each proxy is recorded as soon as it exists; a kind already recorded is reused.
+ * Steps 2-4. Each proxy is recorded as soon as it exists; a kind already recorded is reused. A run
+ * that deploys the bonus vault first checks that the LP vault's pool serves its 30-minute mean.
  * @returns {{pool, bonusVault, migrator}} `deployProxyPair` results, or `{address, recorded}`
  */
 async function deployContracts({ chainId, deployer, config }) {
   const recordedPool = await recordedProxy(chainId, POOL_KIND);
   if (recordedPool) await checkRecordedPool(recordedPool.address, config);
+  if (!pools.registryAddress(chainId, BONUS_KIND)) {
+    await requireVaultPoolServes(config.lpVault, BONUS_VALUATION_WINDOW, `${BONUS_KIND}'s initialize`);
+  }
   const pool = recordedPool || (await deployPool({ chainId, deployer, config }));
   const bonusVault =
     (await recordedProxy(chainId, BONUS_KIND)) || (await deployBonusVault({ chainId, deployer, config, pool }));

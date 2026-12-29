@@ -2,6 +2,7 @@ const hre = require("hardhat");
 const guard = require("./lib/staking-pool-guard");
 const { Manifest } = require("@openzeppelin/upgrades-core");
 const pools = require("./lib/pools");
+const { BONUS_VALUATION_WINDOW, requireVaultPoolServes } = require("./lib/oracle");
 
 // Deploy ONE new UUPS implementation for a proxy that is already live, and print the two
 // `lp-timelock.js` command lines that activate it.
@@ -482,6 +483,11 @@ async function deployImplementation(options) {
     proxyAddress,
     registryEntry && sameValue(registryEntry.address, proxyAddress) ? registryEntry : undefined
   );
+
+  if (kind === "BonusEscrow") {
+    const vaultAddress = constructorArgs[CONSTRUCTOR_SOURCES[kind].getters.indexOf("vault")];
+    await requireVaultPoolServes(vaultAddress, BONUS_VALUATION_WINDOW, "The new implementation's constructor");
+  }
 
   const unsafeAllow = [...UUPS_UNSAFE_ALLOW, ...unsafeAllowExtra];
 

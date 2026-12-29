@@ -1110,6 +1110,11 @@ TIMELOCK_ACTION=execute-batch  TIMELOCK_BATCH=<file> TIMELOCK_SALT_TAG=staking-v
   npx hardhat run scripts/lp-timelock.js --network sepolia
 ```
 
+Before its first transaction a run that deploys the bonus vault checks that the LP vault's Uniswap pool
+serves the 30-minute mean the vault's initializer asks for: at least 1,801 current observation slots
+and 1,800 s of history. Otherwise it stops with nothing sent (`scripts/grow-oracle.js` grows the pool).
+`deploy-apebond.js` (activate) and `deploy-implementation.js` (`BonusEscrow`) make the same check.
+
 The deployer owns the three proxies until the batch runs, and sends only the wiring that opens no
 route: `pool.setBonusVault(bonusVault)`, then `transferOwnership(timelock)` on all three (a
 nomination). The batch, in order: `acceptOwnership()` on the three,

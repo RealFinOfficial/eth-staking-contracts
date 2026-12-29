@@ -774,6 +774,37 @@ describe("deploy-implementation.js", function () {
       );
     });
 
+    // BonusEscrow's constructor refuses a pool that cannot serve its 30-minute mean.
+    it("refuses a BonusEscrow implementation on a pool that cannot serve 30 minutes, before sending anything", async function () {
+      const escrow = await upgrades.deployProxy(
+        await ethers.getContractFactory("BonusEscrow"),
+        [timelockAddr, ethers.ZeroAddress],
+        { kind: "uups", constructorArgs: [assetAddr, vaultAddr], unsafeAllow: UUPS_UNSAFE_ALLOW }
+      );
+      const run = async () =>
+        deployImplementation({
+          kind: "BonusEscrow",
+          proxyAddress: await escrow.getAddress(),
+          contractName: "BonusEscrowV2Mock",
+          unsafeAllowExtra: V2_UNSAFE_ALLOW_EXTRA,
+          deployer,
+          quiet: true,
+        });
+
+      const nonce = await ethers.provider.getTransactionCount(deployer.address);
+      await pool.connect(alice).setObservationCardinality(301);
+      await expect(run()).to.be.rejectedWith(
+        new RegExp(`pool ${poolAddr} has 301 observation slots.*needs at least 1801.*nothing was sent`, "s")
+      );
+      await pool.connect(alice).setObservationCardinality(1801);
+      await pool.connect(alice).setHistorySeconds(1799);
+      await expect(run()).to.be.rejectedWith(/observe\(\[1800, 0\]\) reverts.*nothing was sent/s);
+      expect(await ethers.provider.getTransactionCount(deployer.address), "nothing was sent").to.equal(nonce);
+
+      await pool.connect(alice).setHistorySeconds(1800);
+      expect((await run()).reused).to.equal(false);
+    });
+
     // Review fix of 2026-12-10: Road to Mainnet Staking needs NEW proxies. A staking contract is
     // refused when it is not on the reward revision or when it holds stakes.
     async function freshStakingPool() {

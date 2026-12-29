@@ -513,6 +513,9 @@ scripts/             — Deployment and interaction scripts (see scripts/README.
                               drift apart
   lib/proxies.js            — deployContract / deployProxyPair: the one code path every proxy is
                               born through (validate, implementation, LPProxy, forceImport)
+  lib/oracle.js             — The 30-minute oracle check (1,801 slots, 1,800 s of history) that
+                              deploy-staking-v3.js, deploy-apebond.js (activate) and
+                              deploy-implementation.js (BonusEscrow) make before they send
   deploy-lp-staking.js      — Deploys the whole LP stack: the timelock first, then the five
                               proxies, each born owned by it with its final roles and links
   lp-fund-rewards.js        — Operator funds the distributor: mints $OVTR into it, sends $ASSET

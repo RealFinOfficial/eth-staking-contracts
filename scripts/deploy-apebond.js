@@ -5,6 +5,7 @@ const hre = require("hardhat");
 const pools = require("./lib/pools");
 const apebond = require("./lib/apebond");
 const { deployContract } = require("./lib/proxies");
+const { requireVaultPoolServes } = require("./lib/oracle");
 // Infura caps `eth_getLogs` at 10,000 blocks per call: one chunked scanner for every script.
 const { MAX_LOG_CHUNK, logChunkFor, scanLogs } = require("./lib/logs");
 const { deployImplementation } = require("./deploy-implementation");
@@ -447,6 +448,14 @@ async function main() {
       `Mode replace-adapter needs a vault that already carries the route, and ${vaultAddress} does not. ` +
         `Run the default mode (LP_APEBOND_MODE=activate) first.`
     );
+  }
+
+  // `activate` deploys the escrow in phase 3, after a new vault implementation may already be sent.
+  const pairLive =
+    Boolean(escrowEntry && (await hasCode(escrowEntry.address))) &&
+    Boolean(adapterEntry && (await hasCode(adapterEntry.address)));
+  if (mode === "activate" && !pairLive) {
+    await requireVaultPoolServes(vaultAddress, apebond.ESCROW_VALUATION_WINDOW, `${ESCROW_KIND}'s constructor`);
   }
 
   let newImplementation = before.implementation;
