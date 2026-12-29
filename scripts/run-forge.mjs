@@ -234,8 +234,8 @@ async function main() {
   const env = {...process.env};
   if (sepolia.url) env.SEPOLIA_RPC_URL = sepolia.url;
   if (mainnet.url) env.MAINNET_RPC_URL = mainnet.url;
-  // The two Avalanche endpoints of [rpc_endpoints]: the override, else Infura. No fork test pins
-  // an Avalanche block yet, so there is no archive probe and no public fallback for them.
+  // The two Avalanche endpoints of [rpc_endpoints]: the override, else Infura. There is no archive
+  // probe and no public fallback for them: without either, their fork tests skip.
   for (const [variable, host] of [
     ["AVALANCHE_RPC_URL", "avalanche-mainnet"],
     ["AVALANCHE_FUJI_RPC_URL", "avalanche-fuji"],

@@ -65,6 +65,6 @@ int_types = "long"
 sepolia = "${SEPOLIA_RPC_URL}"
 mainnet = "${MAINNET_RPC_URL}"
 # Avalanche C-Chain and Fuji (2026-11-20). run-forge.mjs exports both as <NAME>_RPC_URL -> the
-# Infura endpoint built from INFURA_API_KEY. No fork test uses them yet.
+# Infura endpoint built from INFURA_API_KEY. BonusRebalanceFork and TransitionFujiFork use them.
 avalanche = "${AVALANCHE_RPC_URL}"
 avalanche-fuji = "${AVALANCHE_FUJI_RPC_URL}"
