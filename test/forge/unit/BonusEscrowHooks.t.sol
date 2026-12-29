@@ -8,6 +8,7 @@ import {ApeBondHarness} from "../utils/ApeBondHarness.sol";
 import {BonusEscrow} from "../../../contracts/lp-staking/BonusEscrow.sol";
 import {ApeBondPositionAdapter} from "../../../contracts/lp-staking/ApeBondPositionAdapter.sol";
 import {LPStakingVault} from "../../../contracts/lp-staking/LPStakingVault.sol";
+import {TickMath} from "../../../contracts/lp-staking/libraries/TickMath.sol";
 import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonusEscrowHooks.sol";
 
 /**
@@ -18,12 +19,11 @@ import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonus
  *  What each block proves:
  *    - THE LOOP (P2): buy and unstake in one transaction -> the bonus is forfeited, `totalReserved`
  *      drops, and a claim after the cliff reverts `Forfeited`.
- *    - THE WITHDRAWAL (P3): the document's two no-swap rebalances, on real liquidity math at
- *      $0.25. The first leaves half the value, almost all of it USDC; by the rule of 2026-12-28
- *      the bonus falls to ~0.7 %, not to the ~50 % of the value rule, then to almost nothing. A
- *      value-keeping rebalance keeps the amount; one that compounds fees does not raise it.
- *    - USDC ONLY (2026-12-28): a re-range below the $ASSET price forfeits the bonus, the position
- *      stays staked and stays the holder's.
+ *    - THE WITHDRAWAL (P3): the document's no-swap rebalance to a range just under the $ASSET price
+ *      is refused by the share rule of 2026-12-28. A range that keeps the share but refunds part of
+ *      the tokens scales the bonus by the value left; a value-keeping one keeps it; one that
+ *      compounds fees does not raise it.
+ *    - USDC ONLY (2026-12-28): refused, near or far; the position and the bonus stay as they were.
  *    - AFTER THE CLIFF (D3): unstake -> claim, rebalance -> claim under the OLD id,
  *      unstake -> stake -> claim — all pay the full amount.
  *    - THE ORACLE: a position with no reservation (or a matured one) rebalances with `observe`
@@ -84,52 +84,47 @@ contract BonusEscrowHooksTest is ApeBondHarness {
     // ──────────────────────── The withdrawal (P3) ──────────────
 
     /**
-     * @dev The B.3 document's worked example, through the real vault on real liquidity math:
-     *      $10,000 at $0.25 on 0.2000-0.3125, then a no-swap rebalance to 0.1368-0.25075 (about
-     *      half the value is refunded), then to 0.24925-0.4569 (nearly all the rest). The bonus
-     *      follows the position each time, scaled by the share of value that stayed staked.
+     * @dev The B.3 document's worked example, through the real vault on real liquidity math: $10,000 at
+     *      $0.25 on 0.2000-0.3125, then a no-swap rebalance to 0.1368-0.25075. It would refund about
+     *      19,885 ASSET and leave USDC under the price; the share rule refuses it, and both the
+     *      position and the bonus stay as they were.
      */
-    /// @dev The vector's figures, in memory: the test has more of them than the stack holds.
-    struct Vector {
-        uint256 id0;
-        uint256 id1;
-        uint256 id2;
-        uint256 value0;
-        uint256 bonus0;
-        uint256 bonus1;
-        uint256 bonus2;
-        uint256 assetBefore;
-        uint256 usdcBefore;
+    function test_P3_TheDocumentsWithdrawalIsRefused() public {
+        uint256 id0 = _buyDocumentPosition(alice);
+        (, uint256 bonus0,,,) = mathEscrow.reservationOf(id0);
+        assertApproxEqRel(bonus0, 4_000e18, 0.001e18, "10 % of 40,000 ASSET");
+        _assertRebalanceRefused(id0, R1_LOWER, R1_UPPER);
+        _assertRebalanceRefused(id0, PRICE_TICK - 6_000, PRICE_TICK - 1_000);
+        _assertRebalanceRefused(id0, PRICE_TICK - 700, PRICE_TICK - 513);
+        (, uint256 same,,, bool forfeited) = mathEscrow.reservationOf(id0);
+        assertEq(same, bonus0, "nothing was lost");
+        assertFalse(forfeited, "live");
+        assertEq(mathVault.stakerOf(id0), alice, "still staked");
     }
 
-    function test_P3_TheDocumentsTwoRebalanceWithdrawalScalesTheBonus() public {
-        Vector memory v;
-        v.id0 = _buyDocumentPosition(alice);
-        v.value0 = _mathValue(v.id0);
-        (, v.bonus0,,,) = mathEscrow.reservationOf(v.id0);
-        assertApproxEqRel(v.value0, 40_000e18, 0.001e18, "the start position is worth $10,000 = 40,000 ASSET");
-        assertApproxEqRel(v.bonus0, 4_000e18, 0.001e18, "and its bonus is 10 % of that");
-        v.assetBefore = asset.balanceOf(alice);
-        v.usdcBefore = usdcToken.balanceOf(alice);
+    /// @dev Value that leaves still takes its share of the bonus: a range that holds 40 % or more in
+    ///      ASSET but cannot take all the tokens refunds the rest, and the bonus follows the value.
+    function test_P3_ValueThatLeavesScalesTheBonus() public {
+        uint256 id0 = _buyDocumentPosition(alice);
+        (, uint256 bonus0,,,) = mathEscrow.reservationOf(id0);
+        uint256 value0 = _mathValue(id0);
+        (int24 lower, int24 upper) = _band(PRICE_TICK - 6_000, PRICE_TICK + 5_000);
+        uint256 assetBefore = asset.balanceOf(alice);
 
-        // Rebalance 1: the upper bound $0.00075 above the price. All USDC, almost no ASSET.
         vm.prank(alice);
-        (int24 l1, int24 u1) = _band(R1_LOWER, R1_UPPER);
-        v.id1 = mathVault.rebalance(v.id0, l1, u1, _noSwap(), FAR_DEADLINE);
-        v.bonus1 = _assertMoved(v.id0, v.id1);
-        assertApproxEqRel(asset.balanceOf(alice) - v.assetBefore, 19_885e18, 0.001e18, "about 19,885 ASSET refunded");
+        uint256 id1 = mathVault.rebalance(id0, lower, upper, _noSwap(), FAR_DEADLINE);
+        uint256 bonus1 = _assertMoved(id0, id1);
+        assertGt(asset.balanceOf(alice), assetBefore, "part of the ASSET came back");
+        assertLt(_mathValue(id1), value0, "the position is worth less");
+        assertApproxEqRel(bonus1, bonus0 * _mathValue(id1) / value0, 1e12, "in proportion to the value left");
+        assertEq(mathEscrow.totalReserved(), bonus1, "and that is what is owed");
+    }
 
-        // Rebalance 2: the lower bound $0.00075 below the price. Almost all USDC is refunded.
+    function _assertRebalanceRefused(uint256 id, int24 lower, int24 upper) private {
+        (int24 l, int24 u) = _band(lower, upper);
         vm.prank(alice);
-        (int24 l2, int24 u2) = _band(R2_LOWER, R2_UPPER);
-        v.id2 = mathVault.rebalance(v.id1, l2, u2, _noSwap(), FAR_DEADLINE);
-        v.bonus2 = _assertMoved(v.id1, v.id2);
-        // The document rounds its table (115 ASSET, 0.17 USDC left); the exact math leaves ~2.45 USDC.
-        assertApproxEqRel(
-            usdcToken.balanceOf(alice) - v.usdcBefore, 4_999.83e6, 0.001e18, "about 4,999.83 USDC refunded"
-        );
-
-        _reportVector(v);
+        vm.expectPartialRevert(BonusEscrow.BonusTokenShareTooLow.selector);
+        mathVault.rebalance(id, l, u, _noSwap(), FAR_DEADLINE);
     }
 
     /// @dev The document's start band in the pool's real token order.
@@ -152,42 +147,36 @@ contract BonusEscrowHooksTest is ApeBondHarness {
         assertEq(gone, address(0), "and left the burned id");
     }
 
-    function _reportVector(Vector memory v) private view {
-        uint256 ppm1 = v.bonus1 * 1e6 / v.bonus0;
-        uint256 ppm2 = v.bonus2 * 1e6 / v.bonus0;
-        console.log("P3 vector: bonus after rebalance 1, ppm of the original", ppm1);
-        console.log("P3 vector: bonus after rebalance 2, ppm of the original", ppm2);
-        console.log("P3 vector: value left after rebalance 2, ppm", _mathValue(v.id2) * 1e6 / v.value0);
-        // Half the value stays after the first, but only ~0.3 % of the start value is ASSET, and
-        // 2.5 times that is what counts.
-        assertGe(ppm1, 6_500, "about 0.7 % after the first");
-        assertLe(ppm1, 8_000, "about 0.7 % after the first");
-        assertLe(ppm2, 100, "under 0.01 % after the second");
-        assertLt(v.bonus2 * 10_000 / BONUS_BPS, _mathValue(v.id2), "less than 10 % of the value that is left");
-        assertEq(mathEscrow.totalReserved(), v.bonus2, "totalReserved is the scaled amount");
-    }
-
-    /// @dev The gap of 2026-12-28 through the real vault on real liquidity math: the range sits
-    ///      wholly below the $ASSET price, so the mint takes USDC only and the ASSET is refunded.
-    function test_Rebalance_ToUsdcOnlyForfeitsTheBonusAndKeepsTheStake() public {
+    /// @dev The refusal through the real vault: right after a fall the whole rebalance reverts, the
+    ///      position and the bonus stay as they were, the exit stays open, and once the mean has
+    ///      caught up the same call goes through.
+    function test_Rebalance_RightAfterAFallIsRefusedAndNothingIsLost() public {
         uint256 id0 = _buyDocumentPosition(alice);
-        (int24 lower, int24 upper) = _band(PRICE_TICK - 3_000, PRICE_TICK - 300);
-        uint256 assetBefore = asset.balanceOf(alice);
+        (, uint256 bonus0,,,) = mathEscrow.reservationOf(id0);
+        int24 fallen = _tk(PRICE_TICK - 1_000);
+        mathPool.setTicks(fallen, _tk(PRICE_TICK));
+        mathPool.setSqrtPriceX96(TickMath.getSqrtRatioAtTick(fallen));
+        (int24 lower, int24 upper) = _band(PRICE_TICK - 1_420, PRICE_TICK - 580);
 
+        vm.prank(alice);
+        vm.expectPartialRevert(BonusEscrow.BonusTokenShareTooLow.selector);
+        mathVault.rebalance(id0, lower, upper, _noSwap(), FAR_DEADLINE);
+        (, uint256 same,,, bool forfeited) = mathEscrow.reservationOf(id0);
+        assertEq(same, bonus0, "the bonus is untouched");
+        assertFalse(forfeited, "and live");
+        assertEq(mathVault.stakerOf(id0), alice, "the position too");
+
+        uint256 snapshot = vm.snapshotState();
+        vm.prank(alice);
+        mathVault.unstake(id0);
+        assertEq(mathNpm.ownerOf(id0), alice, "the exit never waits");
+        vm.revertToState(snapshot);
+
+        mathPool.setTicks(fallen, fallen);
         vm.prank(alice);
         uint256 id1 = mathVault.rebalance(id0, lower, upper, _noSwap(), FAR_DEADLINE);
-
-        assertApproxEqRel(asset.balanceOf(alice) - assetBefore, START_ASSET, 0.001e18, "all the ASSET came back");
-        (address beneficiary, uint256 amount,,, bool forfeited) = mathEscrow.reservationOf(id1);
-        assertEq(beneficiary, alice, "the record followed the position");
-        assertEq(amount, 0, "with nothing in it");
-        assertTrue(forfeited, "forfeited");
-        assertEq(mathEscrow.totalReserved(), 0, "nothing owed");
-        assertEq(mathVault.stakerOf(id1), alice, "the position itself is untouched");
-
-        vm.prank(alice);
-        mathVault.unstake(id1);
-        assertEq(mathNpm.ownerOf(id1), alice, "and leaves whenever its holder asks");
+        (, uint256 after_,,,) = mathEscrow.reservationOf(id1);
+        assertGt(after_, 0, "with the mean there, it goes through");
     }
 
     /// @dev Re-ranging into the same range with the same tokens keeps the value to rounding, and
@@ -377,7 +366,7 @@ contract BonusEscrowHooksTest is ApeBondHarness {
 
         vm.prank(alice);
         vm.expectRevert(bytes("OLD"));
-        vault.rebalance(tokenId, NEW_TICK_LOWER, NEW_TICK_UPPER, _noSwap(), FAR_DEADLINE);
+        vault.rebalance(tokenId, CAMPAIGN_TICK_LOWER, CAMPAIGN_TICK_UPPER, _noSwap(), FAR_DEADLINE);
 
         vm.prank(alice);
         vault.unstake(tokenId);

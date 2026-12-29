@@ -27,10 +27,11 @@ const { deployContract } = require("./lib/proxies");
 //                                  unstakes in the same transaction. The escrow must emit
 //                                  `BonusForfeited`; a claim after the cliff reverts `Forfeited`.
 //   LP_REHEARSAL_PHASE=withdrawal  B.3 P3: a purchase for the SIGNER, then two no-swap rebalances
-//                                  by the signer — first to a range whose upper bound sits just
-//                                  above the price (most of the position is refunded), then to
-//                                  one whose lower bound sits just below it. The bonus follows the
-//                                  position and is scaled each time; the run prints both shares.
+//                                  by the signer, each to a range shorter on one side of the price,
+//                                  so the mint cannot take all the tokens and refunds the rest. The
+//                                  bonus follows the position and is scaled each time; the run prints
+//                                  both shares. A range needs 40 % or more in the bonus token
+//                                  (`BonusEscrow.MIN_SHARE_BPS`), otherwise the rebalance is refused.
 //   LP_REHEARSAL_PHASE=claim       after the cliff: `claim(tokenId)` for every purchase recorded
 //                                  and not yet paid. A claim the escrow cannot cover reverts
 //                                  `InsufficientFunds(needed, balance)` — reported, not hidden.
@@ -48,9 +49,9 @@ const { deployContract } = require("./lib/proxies");
 //   LP_REHEARSAL_AMOUNT0/_AMOUNT1 what to mint with, in whole token0 / token1. Unset: a value-
 //                                 balanced pair using LP_REHEARSAL_BUDGET_BPS of each balance (2000)
 //   LP_REHEARSAL_R1_TICKS / _R2_TICKS  withdrawal: the two ranges as "lower,upper". Unset: R1 =
-//                                 [grid - 6000, grid + spacing], R2 = [grid, grid + 6000 + spacing],
-//                                 grid = the price tick aligned down — the document's shape on the
-//                                 pool's tick grid
+//                                 [grid - 6000, grid + 5100], R2 = [grid - 5100, grid + 6000], on the
+//                                 pool's tick grid, grid = the price tick aligned down: over 40 % in
+//                                 either token, whichever of the two is the bonus token
 //   LP_REHEARSAL_RECORD           the record file (apebond-rehearsal-<chainId>.json beside the registry)
 //   DEPLOYMENTS_FILE              redirects the registry, like every other script here
 //
@@ -434,8 +435,9 @@ async function runWithdrawal({ signer, stack, record, recordFile }) {
 
   const slot0 = await stack.pool.slot0();
   const grid = alignDown(slot0.tick, stack.tickSpacing);
-  const r1 = readRange("LP_REHEARSAL_R1_TICKS", [grid - WITHDRAWAL_WIDTH_TICKS, grid + stack.tickSpacing]);
-  const r2 = readRange("LP_REHEARSAL_R2_TICKS", [grid, grid + WITHDRAWAL_WIDTH_TICKS + stack.tickSpacing]);
+  const shortSide = alignDown(Math.floor(WITHDRAWAL_WIDTH_TICKS * 0.85), stack.tickSpacing);
+  const r1 = readRange("LP_REHEARSAL_R1_TICKS", [grid - WITHDRAWAL_WIDTH_TICKS, grid + shortSide]);
+  const r2 = readRange("LP_REHEARSAL_R2_TICKS", [grid - shortSide, grid + WITHDRAWAL_WIDTH_TICKS]);
   const noSwap = [false, 0, 0, 0, 0];
 
   let current = id0;

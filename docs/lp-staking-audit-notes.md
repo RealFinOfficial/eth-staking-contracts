@@ -1391,12 +1391,13 @@ notifications (item 15) act only on an active reservation:
   and no transfer. Measured with the real escrow behind its proxy, from the caller with cold slots:
   **20,969 gas** forfeiting a live reservation, **5,647** for a position with no reservation —
   against the vault's fixed `BONUS_HOOK_GAS` of 100,000 (lane 1 sized it on a mock at 29,952).
-- `onRebalance` MOVES it to the new `tokenId` and SCALES it: `newAmount = amount × min(1,
-  min(valueNew, 2.5 × heldNew) / valueOld)`, rounded down (zero when the old position is worth
-  nothing); never an increase (I2). `heldNew` is the $ASSET inside the new position
-  (`PositionValue.partsAt`); all three are taken at ONE price, the pool's mean tick over
-  `VALUATION_WINDOW` = 1800 s, read from the pool and not from the vault. The constructor proves the
-  pool can serve the window forever (`OracleHistory.requireServes`). The record is
+- `onRebalance` MOVES it to the new `tokenId`, at the pool's current tick and at its mean tick over
+  `VALUATION_WINDOW` = 1800 s. THE SHARE: at least `MIN_SHARE_BPS` = 40 % of the new position's value
+  must be $ASSET at both, else `BonusTokenShareTooLow(shareBps, minShareBps, atMeanPrice)` reverts the
+  whole rebalance. THE VALUE: `newAmount = amount × min(1, valueNew / valueOld)`, the smaller result of
+  the two, rounded down (zero when the old position is worth nothing); never an increase (I2). Both
+  come from `PositionValue.moveAt`. The constructor proves the pool can serve the window forever
+  (`OracleHistory.requireServes`). The record is
   written under the new id (`forfeited` when zero) and deleted under the old one, which the vault
   burns in the same transaction; `BonusMoved(old, new, beneficiary, amount, newAmount)`.
 - An INACTIVE reservation returns at once and reads no oracle: after the cliff nothing the vault
@@ -1404,29 +1405,32 @@ notifications (item 15) act only on an active reservation:
   id), and an ordinary staker's rebalance never depends on `observe` (L2 applies only to a position
   carrying an active bonus; its `unstake` stays open).
 
-**The $ASSET part (28 Dec 2026).** Until then only the value counted: a holder could re-range to a
-USDC-only range, carry no $ASSET price risk, and keep about 99 % of the bonus (confirmed on a C-Chain
-fork with position #93203). Now the new position counts with 2.5 times its $ASSET, so 40 % or more
-keeps everything and none keeps nothing. Only the NEW side is measured by its $ASSET: the old mix is
-the market's doing, and measuring it would punish a holder who re-centres after a price move. Known
-limits: (a) the rule looks at the moment of the rebalance, and the price can leave any range later;
-(b) whoever moves the 30-minute mean can place a USDC-only range under the real price. Measured on
-the fork at the depth of 28 Dec 2026: 142,334 $ASSET sold to −87 % for 270 s and bought back moves the
-mean by about 3,000 ticks, costs about $120 in fees while nobody else buys the cheap $ASSET, and
-leaves the range 24 % under the price; (c) right after a sharp fall the mean lags, and re-centring at
-once keeps less (−20 %: 88 %, −30 %: 64 %) while 30 minutes later it keeps all of it: a site should
-say so.
+**The share rule (28 Dec 2026).** The bonus is paid for carrying the $ASSET price risk through the
+cliff. Until then only the value counted, and a holder could re-range to USDC far under the price and
+keep about 99 % of the bonus without that risk (confirmed on a C-Chain fork, position #93203). USDC
+right under the price is no better: its holder moves it down again after every fall and never buys. A
+rule that tolerated USDC down to 9.1 % under the price was tried and rejected for that reason: 23 moves
+down to −50 % kept 99.3 % of the bonus. So every single move has to leave $ASSET in the position.
+- WHY 40 %: the adapter accepts no purchase under about 41 %, a campaign band around the price holds
+  50 %, and the least risky range that passes still loses 70 % of what the campaign band loses at −30 %.
+- WHY TWO PRICES: the current one can be pushed inside a transaction, the mean trails a real move.
+- WHY A REFUSAL AND NOT A CUT: right after a real fall a range around the price holds too little $ASSET
+  at the mean, exactly like a range around a pushed price; only time tells them apart, and a cut would
+  be final. The wait is at most 30 minutes (measured: 0 for the campaign band down to −9 %, 8 minutes at
+  −20 %, 26 minutes for ±4 % after −5 %). `unstake` never waits.
+- LIMITS: the market can turn a range into USDC after a rise; whoever holds the price far down for
+  minutes across blocks can move the mean (about 186,000 $ASSET at the depth of 28 Dec 2026, at the risk
+  of others buying it), and the same at a purchase through the adapter.
 
-**The P3 vector, measured** (B.3 §3, through the real vault on real liquidity math,
-`test_P3_TheDocumentsTwoRebalanceWithdrawalScalesTheBonus`): $10,000 at $0.25 on 0.2000–0.3125,
-bonus 10 %; a no-swap rebalance to 0.1368–0.25075 refunds ≈19,885 ASSET and leaves half the value,
-almost all of it USDC: the bonus falls to about **0.7 %** (50.28 % by the value rule); a second one
-to 0.24925–0.4569 refunds ≈4,997.5 USDC and leaves it **under 0.01 %**.
+**The P3 vector** (B.3 §3): the document's first no-swap rebalance, $10,000 at $0.25 from 0.2000–0.3125
+to 0.1368–0.25075, would leave USDC under the price and is refused
+(`test_P3_TheDocumentsWithdrawalIsRefused`). A range that keeps the share but cannot take all the tokens
+scales the bonus by the value left (`test_P3_ValueThatLeavesScalesTheBonus`).
 
 **No pause, no guardian, no admin function that touches a reservation (Q5).** A reservation changes
 only by rule: `reserve`, the two notifications, `claim`.
 
-**Invariants** I1–I7 of B.3 §5.6 plus I8 and I9 (no $ASSET in the new position, no bonus) hold in `test/forge/invariant/BonusEscrowInvariants.t.sol`
+**Invariants** I1–I7 of B.3 §5.6 plus I8 and I9 (every move leaves 40 % or more in $ASSET) hold in `test/forge/invariant/BonusEscrowInvariants.t.sol`
 (512 runs × depth 50 under the ci profile).
 
 **Libraries and licence.** `TickMath` (only `getSqrtRatioAtTick`) and `LiquidityAmounts` (only

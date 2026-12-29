@@ -8,7 +8,7 @@ const {
   stopImpersonatingAccount,
 } = require("@nomicfoundation/hardhat-toolbox/network-helpers");
 
-const { valueAt, scaledAmount, partsAt, escrowScaledAmount } = require("./helpers/positionValue");
+const { valueAt, scaledAmount, shareBpsAt, escrowMovedAmount } = require("./helpers/positionValue");
 
 /**
  * BonusEscrow — the whole life of an ApeBond bonus: reserve, move, scale, forfeit, pay.
@@ -23,9 +23,9 @@ const { valueAt, scaledAmount, partsAt, escrowScaledAmount } = require("./helper
  *     escrow is funded;
  *   - the vault's two notifications are the vault's alone, and follow one rule: an ACTIVE
  *     reservation (exists, not claimed, not forfeited, before its cliff) is forfeited by
- *     `onUnstake` and moved + scaled by `min(1, min(valueNew, 2.5 x heldNew) / valueOld)` at the
- *     pool's 30-minute mean (`heldNew`: the bonus token in the new position) by
- *     `onRebalance`; anything else returns at once without reading the oracle (D3);
+ *     `onUnstake`, and moved by `onRebalance` when at least 40 % of the new position is the bonus
+ *     token at the pool's current price and at its 30-minute mean, scaled by the value that stayed;
+ *     anything else returns at once without reading the oracle (D3);
  *   - the same rules hold through a REAL `LPStakingVault` proxy linked with `setBonusEscrow`;
  *   - `recoverSurplus` reaches only `balance - totalReserved`, and nothing while more is owed
  *     than held; its two-argument form moves a named amount of that surplus and reverts
@@ -784,44 +784,53 @@ describe("BonusEscrow", function () {
       expect((await escrow.reservationOf(2n)).amount).to.equal(BONUS);
     });
 
-    it("values both positions at the TWAP tick, not at spot", async function () {
-      await reserve(1n, alice, BONUS);
-      // A range whose value relative to OLD differs between tick 0 and tick 400.
-      const NEW = snap(-300, 900, 600_000n);
-      await pool.setTicks(400, 0); // spot 400, TWAP 0 — deviation not consulted by the escrow
-
-      const atTwap = escrowScaledAmount(BONUS, OLD, NEW, 0, bonusIsToken0);
-      const atSpot = escrowScaledAmount(BONUS, OLD, NEW, 400, bonusIsToken0);
-      expect(atTwap).to.not.equal(atSpot);
-
-      await asVault((e) => e.onRebalance(1n, 2n, OLD, NEW));
-      expect((await escrow.reservationOf(2n)).amount).to.equal(atTwap);
-    });
-
     // The bonus token side of the price: `[lower, upper]` written for the bonus token as token0.
     const oriented = (lower, upper, liquidity) =>
       bonusIsToken0 ? snap(lower, upper, liquidity) : snap(-upper, -lower, liquidity);
+    const side = () => (bonusIsToken0 ? 1 : -1);
 
-    it("forfeits the bonus of a move into the other token only, however much it is worth", async function () {
-      const cliff = await reserve(1n, alice, BONUS);
-      const NEW = oriented(-2400, -1200, 50_000_000n);
-      expect(await valueOf(NEW)).to.be.gt(await valueOf(OLD));
-      expect(partsAt(NEW.liquidity, NEW.tickLower, NEW.tickUpper, 0, bonusIsToken0)[1]).to.equal(0n);
-      expect((await escrow.previewRebalance(1n, OLD, NEW)).newAmount).to.equal(0n);
-
+    /// The move and its preview are both refused with this share, and the record stays whole.
+    async function expectRefused(newer, share, atMean) {
       await asVault(async (e) => {
-        await expect(e.onRebalance(1n, 2n, OLD, NEW))
-          .to.emit(escrow, "BonusMoved")
-          .withArgs(1n, 2n, alice.address, BONUS, 0n);
-        await e.onRebalance(2n, 3n, NEW, OLD); // moving back restores nothing
+        await expect(e.onRebalance(1n, 2n, OLD, newer))
+          .to.be.revertedWithCustomError(escrow, "BonusTokenShareTooLow")
+          .withArgs(share, 4_000n, atMean);
       });
-      expect((await escrow.reservationOf(2n)).forfeited).to.equal(true);
-      expect((await escrow.reservationOf(3n)).beneficiary).to.equal(ZERO);
-      expect(await escrow.totalReserved()).to.equal(0n);
+      await expect(escrow.previewRebalance(1n, OLD, newer)).to.be.revertedWithCustomError(
+        escrow,
+        "BonusTokenShareTooLow"
+      );
+      const r = await escrow.reservationOf(1n);
+      expect(r.amount).to.equal(BONUS);
+      expect(r.forfeited).to.equal(false);
+    }
 
-      await asset.transfer(escrowAddr, BONUS);
-      await time.increaseTo(cliff);
-      await expect(escrow.claim(2n)).to.be.revertedWithCustomError(escrow, "Forfeited").withArgs(2n);
+    it("refuses a move into the other token only, far under the price or right under it", async function () {
+      expect(await escrow.MIN_SHARE_BPS()).to.equal(4_000n);
+      await reserve(1n, alice, BONUS);
+      for (const [lower, upper] of [[-24000, -12000], [-2400, -1200], [-660, -480], [-120, -1]])
+        await expectRefused(oriented(lower, upper, 50_000_000n), 0n, false);
+      expect(await escrow.totalReserved()).to.equal(BONUS);
+    });
+
+    it("refuses each step of following the price down with the other token", async function () {
+      await reserve(1n, alice, BONUS);
+      for (let price = 0; price >= -3000; price -= 600) {
+        await pool.setTicks(price * side(), price * side());
+        await expectRefused(oriented(price - 700, price - 513, 50_000_000n), 0n, false);
+      }
+    });
+
+    it("keeps the whole bonus at 40 % and refuses just under it", async function () {
+      await reserve(1n, alice, BONUS);
+      const short = oriented(-1200, 770, 9_000_000n);
+      expect(shareBpsAt(short, 0, bonusIsToken0)).to.be.lt(4_000n);
+      await expectRefused(short, shareBpsAt(short, 0, bonusIsToken0), false);
+      const enough = oriented(-1200, 840, 9_000_000n);
+      expect(shareBpsAt(enough, 0, bonusIsToken0)).to.be.gte(4_000n);
+      expect((await escrow.previewRebalance(1n, OLD, enough)).newAmount).to.equal(BONUS);
+      await asVault((e) => e.onRebalance(1n, 2n, OLD, enough));
+      expect((await escrow.reservationOf(2n)).amount).to.equal(BONUS);
     });
 
     it("keeps the whole bonus of a move into the bonus token only", async function () {
@@ -830,33 +839,41 @@ describe("BonusEscrow", function () {
       expect((await escrow.reservationOf(2n)).amount).to.equal(BONUS);
     });
 
-    it("counts 2.5 times the bonus-token part, and previews exactly what the move then does", async function () {
-      for (const [id, lower, upper] of [[1n, -1200, 1200], [11n, -1400, 600], [21n, -1200, 300], [31n, -1200, 60]]) {
-        await reserve(id, alice, BONUS);
-        const NEW = oriented(lower, upper, 2_000_000n);
-        const expected = escrowScaledAmount(BONUS, OLD, NEW, 0, bonusIsToken0);
-        const [amount, newAmount] = await escrow.previewRebalance(id, OLD, NEW);
-        expect(amount).to.equal(BONUS);
-        expect(newAmount).to.equal(expected);
-        await asVault((e) => e.onRebalance(id, id + 1n, OLD, NEW));
-        expect((await escrow.reservationOf(id + 1n)).amount).to.equal(expected);
-      }
+    it("asks the current price after a rise and the mean after a fall, and lets the same move through later", async function () {
+      await reserve(1n, alice, BONUS);
+      await pool.setTicks(400 * side(), 0);
+      await expectRefused(oriented(60, 360, 9_000_000n), 0n, false);
+
+      const around = oriented(-930, -90, 9_000_000n);
+      await pool.setTicks(-510 * side(), 0);
+      await expectRefused(around, shareBpsAt(around, 0, bonusIsToken0), true);
+
+      await pool.setTicks(-510 * side(), -510 * side());
+      await asVault((e) => e.onRebalance(1n, 2n, OLD, around));
+      expect((await escrow.reservationOf(2n)).amount).to.equal(BONUS);
     });
 
-    it("prices at the pool's 30-minute mean, whatever window the vault's operator sets", async function () {
+    it("uses the pool's 30-minute mean, whatever window the vault's operator sets", async function () {
       expect(await escrow.VALUATION_WINDOW()).to.equal(1800n);
-      expect(await escrow.HELD_MULTIPLIER_BPS()).to.equal(25_000n);
       expect(await escrow.pool()).to.equal(poolAddr);
       await reserve(1n, alice, BONUS);
-      // Five minutes at 1200 ticks: 200 ticks of the 30-minute mean, all of a 5-minute one.
-      const side = bonusIsToken0 ? 1 : -1;
-      await pool.setRecentTick(-1200 * side, 300);
-      const NEW = oriented(-1620, -780, 9_000_000n);
-      expect(partsAt(NEW.liquidity, NEW.tickLower, NEW.tickUpper, -1200 * side, bonusIsToken0)[1]).to.be.gt(0n);
+      await pool.setRecentTick(-3000 * side(), 300); // the 30-minute mean is 500 ticks down, a 5-minute one 3000
+      await pool.setCurrentTick(-3000 * side());
       await vault.setTwapParams(300, MAX_DEVIATION_TICKS);
-      expect((await escrow.previewRebalance(1n, OLD, NEW)).newAmount).to.equal(0n);
+      const around = oriented(-3420, -2580, 9_000_000n);
+      expect(shareBpsAt(around, -3000 * side(), bonusIsToken0)).to.be.gte(4_000n);
+      await expectRefused(around, 0n, true);
+    });
+
+    it("takes the smaller value result of the two prices, and previews exactly what the move does", async function () {
+      await reserve(1n, alice, BONUS);
+      await pool.setTicks(150 * side(), 0);
+      const NEW = oriented(-1200, 1500, 300_000n);
+      const expected = escrowMovedAmount(BONUS, OLD, NEW, 0, bonusIsToken0, 150 * side());
+      expect(expected).to.be.lt(BONUS);
+      expect((await escrow.previewRebalance(1n, OLD, NEW)).newAmount).to.equal(expected);
       await asVault((e) => e.onRebalance(1n, 2n, OLD, NEW));
-      expect((await escrow.reservationOf(2n)).forfeited).to.equal(true);
+      expect((await escrow.reservationOf(2n)).amount).to.equal(expected);
     });
 
     it("cannot be deployed on a pool that does not hold 30 minutes of history", async function () {
@@ -872,19 +889,13 @@ describe("BonusEscrow", function () {
         .withArgs(1800n);
     });
 
-    it("forfeits at the new id when the new position is worth nothing", async function () {
-      const cliff = await reserve(1n, alice, BONUS);
-      await asVault(async (e) => {
-        await expect(e.onRebalance(1n, 2n, OLD, snap(TICK_LOWER, TICK_UPPER, 0n)))
-          .to.emit(escrow, "BonusMoved")
-          .withArgs(1n, 2n, alice.address, BONUS, 0n);
-      });
+    it("forfeits at the new id when all but a trace of the value was taken out", async function () {
+      const big = snap(TICK_LOWER, TICK_UPPER, 10n ** 30n);
+      const cliff = await reserve(1n, alice, 1_000n);
+      await asVault((e) => e.onRebalance(1n, 2n, big, snap(TICK_LOWER, TICK_UPPER, 1_000_000n)));
       const r = await escrow.reservationOf(2n);
       expect(r.forfeited).to.equal(true);
-      expect(r.amount).to.equal(0n);
       expect(await escrow.totalReserved()).to.equal(0n);
-
-      await asset.transfer(escrowAddr, BONUS);
       await time.increaseTo(cliff);
       await expect(escrow.claim(2n)).to.be.revertedWithCustomError(escrow, "Forfeited").withArgs(2n);
     });
@@ -1003,8 +1014,7 @@ describe("BonusEscrow", function () {
       const [, , , , , , , newLiquidity] = await nfpm.positions(newId);
       const older = snap(TICK_LOWER, TICK_UPPER, liquidity);
       const newer = snap(lower, upper, newLiquidity);
-      const expected = escrowScaledAmount(BONUS, older, newer, 0, bonusIsToken0);
-      expect(expected).to.equal(scaledAmount(BONUS, await valueOf(older), await valueOf(newer))); // value alone decides
+      const expected = escrowMovedAmount(BONUS, older, newer, 0, bonusIsToken0);
       expect(expected).to.be.lt(BONUS);
       expect(expected).to.be.gt(0n);
       expect((await escrow.reservationOf(newId)).amount).to.equal(expected);
@@ -1028,7 +1038,7 @@ describe("BonusEscrow", function () {
       await pool.setObserveReverts(true);
 
       await expect(
-        vault.connect(alice).rebalance(tokenId, NEW_TICK_LOWER, NEW_TICK_UPPER, NO_SWAP, FAR_DEADLINE)
+        vault.connect(alice).rebalance(tokenId, TICK_LOWER, TICK_UPPER, NO_SWAP, FAR_DEADLINE)
       ).to.be.revertedWith("OLD");
       await expect(vault.connect(alice).unstake(tokenId)).to.emit(escrow, "BonusForfeited");
     });

@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 
 import "@openzeppelin/contracts/utils/math/Math.sol";
 
+import "../interfaces/IBonusEscrowHooks.sol";
 import "./LiquidityAmounts.sol";
 import "./TickMath.sol";
 
@@ -33,6 +34,7 @@ import "./TickMath.sol";
  */
 library PositionValue {
     uint256 internal constant Q96 = 1 << 96;
+    uint256 internal constant BPS = 10_000;
 
     /// @notice Value of `liquidity` on [tickLower, tickUpper] at price `tick`, expressed in one of
     ///         the pool's two tokens. Liquidity only: uncollected fees are not counted. Rounds down.
@@ -76,5 +78,28 @@ library PositionValue {
         value = inToken0
             ? amount0 + Math.mulDiv(Math.mulDiv(amount1, Q96, sqrtP), Q96, sqrtP)
             : amount1 + Math.mulDiv(Math.mulDiv(amount0, sqrtP, Q96), sqrtP, Q96);
+    }
+
+    /// @notice One rebalance judged at ONE price: what the VALUE that stayed leaves of a bonus of
+    ///         `amount`, and which part of the new position is the bonus token.
+    /// @param tick The price both positions are valued at.
+    /// @param inToken0 True when the bonus token is the pool's token0.
+    /// @return newAmount `amount x min(1, valueNew / valueOld)`, rounded down; zero when the old
+    ///         position is worth nothing at `tick`.
+    /// @return shareBps The bonus token's share of the new position's value, in basis points, rounded
+    ///         down; zero when the new position is worth nothing.
+    function moveAt(
+        uint256 amount,
+        IBonusEscrowHooks.Snapshot calldata old_,
+        IBonusEscrowHooks.Snapshot calldata new_,
+        int24 tick,
+        bool inToken0
+    ) internal pure returns (uint256 newAmount, uint256 shareBps) {
+        uint256 valueOld = valueAt(old_.liquidity, old_.tickLower, old_.tickUpper, tick, inToken0);
+        (uint256 valueNew, uint256 heldNew) =
+            partsAt(new_.liquidity, new_.tickLower, new_.tickUpper, tick, inToken0);
+
+        if (valueNew != 0) shareBps = Math.mulDiv(heldNew, BPS, valueNew);
+        if (valueOld != 0) newAmount = valueNew >= valueOld ? amount : Math.mulDiv(amount, valueNew, valueOld);
     }
 }

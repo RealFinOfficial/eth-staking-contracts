@@ -3249,7 +3249,7 @@ describe("LP staking — local fork node (fresh Uniswap V3 pool, mock tokens)", 
       );
     });
 
-    it("E5 P3 on the real pool: two no-swap rebalances scale the bonus by the value and the ASSET that stayed", async function () {
+    it("E5 P3 on the real pool: USDC under the price is refused, value that leaves scales the bonus", async function () {
       await rpc.advance(provider, 1801); // the escrow prices at the 30-minute mean
       const twapTick = await settleTwap();
       const { tokenId: id0 } = await mintCampaignPosition("soulZapCaller", w.soulZapCaller.address);
@@ -3259,8 +3259,19 @@ describe("LP staking — local fork node (fresh Uniswap V3 pool, mock tokens)", 
       expect(bonus0).to.be.greaterThan(0n);
 
       const grid = uni.alignDown(twapTick);
-      const r1 = [grid - 6000, grid + 60]; // the upper bound one tick-spacing above the price
-      const r2 = [grid, grid + 6060]; // the lower bound at the price's own grid tick
+      // Written for $ASSET as token0; mirrored around the grid when USDC is.
+      const at = (lower, upper) => (bonusIsToken0 ? [grid + lower, grid + upper] : [grid - upper, grid - lower]);
+      for (const range of [at(-6000, -120), at(-6000, -1200)]) {
+        await chain.expectCustomError(
+          provider,
+          apeVault.connect(w.dave).rebalance(id0, range[0], range[1], swapLeg(0n), C.FAR_DEADLINE),
+          escrow.interface,
+          "BonusTokenShareTooLow"
+        );
+      }
+      expect((await escrow.reservationOf(id0))[1], "a refused move costs nothing").to.equal(bonus0);
+      const r1 = at(-6000, 5100); // holds over 40 % in $ASSET and cannot take all of it
+      const r2 = at(-3000, 9000); // and back the other way
       const steps = [];
       let current = id0;
       for (const range of [r1, r2]) {
@@ -3273,7 +3284,7 @@ describe("LP staking — local fork node (fresh Uniswap V3 pool, mock tokens)", 
         const moved = chain.parseEvent(receipt, escrow.interface, escrowAddr, "BonusMoved");
         const tick = Number((await apeVault.previewTwap()).twapTick);
         expect(tick, "a no-swap rebalance does not move the TWAP").to.equal(twapTick);
-        const expected = pv.escrowScaledAmount(
+        const expected = pv.escrowMovedAmount(
           amountBefore,
           {
             liquidity: before.liquidity,
@@ -3303,7 +3314,7 @@ describe("LP staking — local fork node (fresh Uniswap V3 pool, mock tokens)", 
         `of the bonus, R2 [${r2}] -> ${ppm[1] / 10_000} %`;
       notes.push(`apebond E5 ${line}`);
       console.log(`      ${line}`);
-      expect(ppm[0]).to.be.lessThan(800_000);
+      expect(ppm[0]).to.be.lessThan(1_000_000);
       expect(ppm[1]).to.be.lessThan(ppm[0]);
       expect(await apeVault.stakerOf(current)).to.equal(w.dave.address);
       p3 = { tokenId: current, amount: steps[1].newAmount };

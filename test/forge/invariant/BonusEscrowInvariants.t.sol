@@ -78,7 +78,7 @@ contract BonusEscrowHandler is Test {
     uint256 public i7Violations;
     uint256 public i8Violations;
     uint256 public i9Violations;
-    uint256 public movesWithoutAsset;
+    uint256 public movesChecked;
 
     uint256 public funded;
     uint256 public paidOut;
@@ -435,18 +435,15 @@ contract BonusEscrowHandler is Test {
         return PositionValue.valueAt(liquidity, lower, upper, pool.twapTick(), escrow.bonusIsToken0());
     }
 
-    /// @dev I9: after a move the amount is at most `before x 2.5 x held / valueOld`.
+    /// @dev I9: a move that went through left at least 40 % of the position in ASSET.
     function _checkI9(uint256 newId, uint256 amountBefore, uint256 valueOld) internal {
         (,,,,, int24 lower, int24 upper, uint128 liquidity,,,,) = npm.positions(newId);
-        (, uint256 held) =
+        (uint256 value, uint256 held) =
             PositionValue.partsAt(liquidity, lower, upper, pool.twapTick(), escrow.bonusIsToken0());
-        (, uint256 amount,,, bool forfeited) = escrow.reservationOf(newId);
-        if (held == 0) {
-            ++movesWithoutAsset;
-            if (amount != 0 || !forfeited) ++i9Violations;
-        } else if (valueOld == 0 ? amount != 0 : amount * valueOld * 2 > amountBefore * held * 5) {
-            ++i9Violations;
-        }
+        (, uint256 amount,,,) = escrow.reservationOf(newId);
+        ++movesChecked;
+        if (held * 10_000 < value * escrow.MIN_SHARE_BPS()) ++i9Violations;
+        if (valueOld == 0 ? amount != 0 : amount * valueOld > amountBefore * value) ++i9Violations;
     }
 
     function _range(uint256 seed) internal pure returns (int24, int24) {
@@ -484,8 +481,7 @@ contract BonusEscrowHandler is Test {
  *       is free; `recoverSurplus(to, amount)` pays exactly `amount` and leaves at least
  *       `totalReserved`, or refuses (zero amount, more than the surplus, nothing free) and
  *       moves nothing. Through either owner action the balance never drops below `totalReserved`.
- *    I9 a move before the cliff leaves at most `amount x 2.5 x held / valueOld`: a new position
- *       with no $ASSET in it keeps no bonus (the rule of 2026-12-28).
+ *    I9 every move before the cliff leaves at least 40 % of the position in $ASSET.
  *  And the conservation identity: escrow balance = funded - paid - recovered.
  */
 contract BonusEscrowInvariantsTest is ApeBondHarness {
@@ -546,7 +542,7 @@ contract BonusEscrowInvariantsTest is ApeBondHarness {
     }
 
     function invariant_I9_NoAssetNoBonus() public view {
-        assertEq(handler.i9Violations(), 0, "I9: a move kept more than 2.5 x its ASSET");
+        assertEq(handler.i9Violations(), 0, "I9: a move left under 40 % in ASSET");
     }
 
     function invariant_I3_ActiveReservationsSitInTheVaultForTheirBeneficiary() public view {

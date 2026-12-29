@@ -231,8 +231,8 @@ describe("the ApeBond operator scripts — funding and the test-stack rehearsal"
       await chain.send(nfpm.connect(w.deployer).setMintConsumeBps(10_000));
       const reservedBefore = await escrow.totalReserved();
       const result = await rehearsalOk("withdrawal", {
-        LP_REHEARSAL_R1_TICKS: "-1200,600",
-        LP_REHEARSAL_R2_TICKS: "-600,1800",
+        LP_REHEARSAL_R1_TICKS: "-1200,1020",
+        LP_REHEARSAL_R2_TICKS: "-1020,1200",
       });
 
       const record = readRecord().purchases.at(-1);

@@ -51,17 +51,23 @@ interface IBonusEscrowVault {
  *    - {onUnstake} of an active reservation FORFEITS it: `totalReserved` drops by the amount, the
  *      amount becomes zero and `forfeited` is set. The record stays, so the same NFT can never
  *      carry a second bonus ({DuplicateReservation}).
- *    - {onRebalance} of an active reservation MOVES it to the new `tokenId` and SCALES it by
+ *    - {onRebalance} of an active reservation MOVES it to the new `tokenId`, under two rules:
  *
- *          min(1, min(valueNew, 2.5 x heldNew) / valueOld)
+ *        1. THE SHARE. At least {MIN_SHARE_BPS} (40 %) of the new position's value must be the bonus
+ *           token ($ASSET), at the pool's current price and at its mean over {VALUATION_WINDOW}.
+ *           Otherwise the rebalance is refused ({BonusTokenShareTooLow}) and nothing changes.
+ *        2. THE VALUE. The bonus is scaled by `min(1, valueNew / valueOld)` at the same two prices,
+ *           the smaller result: tokens returned to the staker reduce it in proportion. It never
+ *           increases.
  *
- *      where `heldNew` is the bonus token ($ASSET) inside the NEW position, and all three are
- *      taken at ONE price: the pool's own mean tick over {VALUATION_WINDOW}, 30 minutes (P3, and
- *      the rule of 2026-12-28). The bonus never increases. A rebalance that keeps the value and
- *      leaves 40 % or more of it in $ASSET keeps the amount; one that returns tokens to the staker,
- *      or leaves less in $ASSET, reduces it in proportion; one that leaves no $ASSET forfeits it.
- *      Until 2026-12-28 only the value counted, so a holder could move to a USDC-only range,
- *      drop the price risk the bonus is paid for, and keep about 99 % of it.
+ *      WHAT THE SHARE GUARDS. The bonus is paid for carrying the $ASSET price risk through the cliff.
+ *      USDC under the price carries none, not even right under it: its holder keeps moving it down
+ *      as the price falls and never buys. So $ASSET has to be in the position at EVERY move. 40 % is
+ *      what the adapter itself asks for: no purchase it accepts holds less than 41 %.
+ *      WHY TWO PRICES. The current one can be pushed inside a transaction, the mean trails a real
+ *      move. Right after a fall a range around the price may therefore have to wait, at most
+ *      {VALUATION_WINDOW}; it is refused and not cut, because a cut would be final. `unstake` never
+ *      waits.
  *    - On a reservation that is NOT active both hooks return at once and read no oracle. That one
  *      rule is D3: after the cliff nothing the vault reports can touch the bonus — a rebalance
  *      after the cliff leaves the reservation under the OLD `tokenId`, and {claim} is called with
@@ -100,8 +106,8 @@ interface IBonusEscrowVault {
  *    I6 at most one reservation is ever created for a given `tokenId`.
  *    I7 after `unlockAt`, only {claim} changes a reservation.
  *    I8 a claim pays exactly `amount` from a balance >= `amount`, or reverts and changes nothing.
- *    I9 a rebalance before the cliff never leaves more than
- *       `amount x 2.5 x heldNew / valueOld`: no $ASSET in the new position, no bonus.
+ *    I9 every rebalance before the cliff leaves at least {MIN_SHARE_BPS} of the position in the
+ *       bonus token, at the current price and at the mean.
  */
 contract BonusEscrow is
     Initializable,
@@ -140,7 +146,7 @@ contract BonusEscrow is
     error AlreadyClaimed(uint256 tokenId);
 
     /// @dev The reservation under `tokenId` was forfeited (an exit before the cliff, or a
-    ///      rebalance that left the position with no bonus token in it).
+    ///      rebalance that took out all but a trace of the value).
     error Forfeited(uint256 tokenId);
 
     /// @dev The cliff has not passed yet. `unlockAt` is the reservation's own.
@@ -156,6 +162,12 @@ contract BonusEscrow is
     /// @dev A named recovery asked for more than the surplus, `balance - totalReserved`.
     error SurplusExceeded(uint256 requested, uint256 available);
 
+    /// @dev The new position would hold `shareBps` of its value in the bonus token, under the
+    ///      `minShareBps` a position with an active bonus needs. `atMeanPrice` false: at the current
+    ///      price, so another range is needed. True: the range is fine now but not yet at the pool's
+    ///      mean, so the price has just fallen; the same call passes once the mean has caught up.
+    error BonusTokenShareTooLow(uint256 shareBps, uint256 minShareBps, bool atMeanPrice);
+
     /// @dev `renounceOwnership` is disabled: it would freeze the upgrade path forever.
     error RenounceDisabled();
 
@@ -166,13 +178,10 @@ contract BonusEscrow is
     ///         the vault's operator-tier `setTwapParams` has no say in it.
     uint32 public constant VALUATION_WINDOW = 1800;
 
-    /// @notice How much of the NEW position counts for the bonus: its bonus-token part times this,
-    ///         and never more than its whole value. 25,000 bps = 2.5, so a position with 40 % or
-    ///         more of its value in the bonus token counts in full and one with none counts for zero.
-    uint256 public constant HELD_MULTIPLIER_BPS = 25_000;
-
-    /// @dev 100 %.
-    uint256 private constant BPS = 10_000;
+    /// @notice The least share of its value a new position must hold in the bonus token, in basis
+    ///         points: 40 %. The adapter's band check never accepts a purchase under about 41 %, so
+    ///         every range like the campaign's own passes.
+    uint256 public constant MIN_SHARE_BPS = 4_000;
 
     // ──────────────────────── Immutables ───────────────────────
 
@@ -205,7 +214,7 @@ contract BonusEscrow is
         uint64 unlockAt;
         /// True once paid. Set BEFORE the transfer.
         bool claimed;
-        /// True once lost: an exit before the cliff, or a rebalance that left no bonus token.
+        /// True once lost: an exit before the cliff, or a rebalance that left no value.
         bool forfeited;
         /// The bonus, in `bonusToken` units. Zero once forfeited.
         uint256 amount;
@@ -252,7 +261,7 @@ contract BonusEscrow is
     event BonusForfeited(uint256 indexed tokenId, address indexed beneficiary, uint256 amount);
 
     /// @notice A bonus followed its position to a new NFT through a rebalance before the cliff,
-    ///         scaled by the value that stayed staked and by how much of it is the bonus token.
+    ///         scaled by the share of the position's value that stayed staked.
     ///         `newAmount` is never above `previousAmount`; zero means the reservation is now
     ///         forfeited.
     event BonusMoved(
@@ -375,6 +384,9 @@ contract BonusEscrow is
      * @return newAmount The bonus after the move; zero means it would be forfeited for good.
      * @dev For a site to show before the wallet signs. A rebalance does not touch a reservation
      *      that is not active, so both figures are then the recorded amount and no oracle is read.
+     *      Reverts with {BonusTokenShareTooLow} when the rebalance would, so a site can tell the
+     *      holder before the wallet signs: pick another range, or wait. An estimate: {onRebalance}
+     *      reads the current tick after the rebalance's own swap.
      */
     function previewRebalance(uint256 tokenId, Snapshot calldata old_, Snapshot calldata new_)
         external
@@ -443,9 +455,9 @@ contract BonusEscrow is
      *         staker. `old_` is the old position as it was before its liquidity was withdrawn;
      *         `new_` is the new position as minted.
      * @dev Vault only, called with no `try` (the rebalance fails closed). An inactive reservation
-     *      returns at once and reads NO oracle. An active one is scaled by {_scaled}, both positions
-     *      at ONE price, the pool's mean tick over {VALUATION_WINDOW}: the bonus never increases, and
-     *      a new position with no bonus token in it at that price keeps nothing.
+     *      returns at once and reads NO oracle. For an active one the new position must hold enough of
+     *      the bonus token ({BonusTokenShareTooLow} otherwise, and the whole rebalance reverts), and
+     *      the bonus is scaled by the value that stayed. See {_scaled}.
      *      The record moves to `newTokenId` (forfeited when the scaled amount is zero) and is
      *      deleted under `oldTokenId`, an NFT the vault burns in this same transaction.
      */
@@ -591,26 +603,25 @@ contract BonusEscrow is
     }
 
     /**
-     * @dev What the bonus keeps after a rebalance:
-     *
-     *          amount x min(1, min(valueNew, 2.5 x heldNew) / valueOld)
-     *
-     *      all three at the pool's mean tick over {VALUATION_WINDOW}; `heldNew` is the bonus token
-     *      inside the NEW position. The OLD position counts with its whole value on purpose: its mix
-     *      is the market's doing and not the holder's, so re-centring after a price move costs
-     *      nothing. Zero when the old position is worth nothing. Rounds down.
+     * @dev The share rule and the value scaling, at the pool's current tick and at its mean tick over
+     *      {VALUATION_WINDOW}; the smaller amount. The current price is checked first, so the error
+     *      says "another range" before it says "wait". The OLD position counts with its value only:
+     *      its mix is the market's doing and not the holder's.
      */
     function _scaled(uint256 amount, Snapshot calldata old_, Snapshot calldata new_) private view returns (uint256) {
-        int24 tick = OracleHistory.meanTick(pool, VALUATION_WINDOW);
+        (, int24 currentTick,,,,,) = pool.slot0();
+        uint256 atCurrent = _movedAt(amount, old_, new_, currentTick, false);
+        uint256 atMean = _movedAt(amount, old_, new_, OracleHistory.meanTick(pool, VALUATION_WINDOW), true);
+        return Math.min(atCurrent, atMean);
+    }
 
-        uint256 valueOld = PositionValue.valueAt(old_.liquidity, old_.tickLower, old_.tickUpper, tick, bonusIsToken0);
-        if (valueOld == 0) return 0;
-
-        (uint256 valueNew, uint256 heldNew) =
-            PositionValue.partsAt(new_.liquidity, new_.tickLower, new_.tickUpper, tick, bonusIsToken0);
-        uint256 counted = Math.min(valueNew, Math.mulDiv(heldNew, HELD_MULTIPLIER_BPS, BPS));
-
-        if (counted >= valueOld) return amount;
-        return Math.mulDiv(amount, counted, valueOld);
+    function _movedAt(uint256 amount, Snapshot calldata old_, Snapshot calldata new_, int24 tick, bool atMeanPrice)
+        private
+        view
+        returns (uint256 newAmount)
+    {
+        uint256 shareBps;
+        (newAmount, shareBps) = PositionValue.moveAt(amount, old_, new_, tick, bonusIsToken0);
+        if (shareBps < MIN_SHARE_BPS) revert BonusTokenShareTooLow(shareBps, MIN_SHARE_BPS, atMeanPrice);
     }
 }

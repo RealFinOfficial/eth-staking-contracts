@@ -119,15 +119,26 @@ function scaledAmount(amount, valueOld, valueNew) {
   return (amount * valueNew) / valueOld;
 }
 
+/** `BonusEscrow.MIN_SHARE_BPS`: the least share of a new position that must be the bonus token. */
+const MIN_SHARE_BPS = 4_000n;
+
+/** The bonus token's share of a `{ liquidity, tickLower, tickUpper }` at `tick`, in bps, rounded down. */
+function shareBpsAt(position, tick, inToken0) {
+  const [value, held] = partsAt(position.liquidity, position.tickLower, position.tickUpper, tick, inToken0);
+  return value === 0n ? 0n : (held * 10_000n) / value;
+}
+
 /**
- * `BonusEscrow`'s scaling since 2026-12-28: the new position counts with 2.5 times its bonus-token
- * part, never more than its whole value. `older` / `newer` are `{ liquidity, tickLower, tickUpper }`.
+ * What `BonusEscrow` leaves of `amount` after a move from `older` to `newer`: the smaller value result
+ * of the mean and the current tick, or `null` when the share rule refuses the move.
  */
-function escrowScaledAmount(amount, older, newer, tick, inToken0) {
-  const valueOld = valueAt(older.liquidity, older.tickLower, older.tickUpper, tick, inToken0);
-  const [valueNew, held] = partsAt(newer.liquidity, newer.tickLower, newer.tickUpper, tick, inToken0);
-  const counted = (held * 25_000n) / 10_000n;
-  return scaledAmount(amount, valueOld, counted < valueNew ? counted : valueNew);
+function escrowMovedAmount(amount, older, newer, meanTick, inToken0, spotTick = meanTick) {
+  const at = (s, t) => valueAt(s.liquidity, s.tickLower, s.tickUpper, t, inToken0);
+  const results = [spotTick, meanTick].map((t) =>
+    shareBpsAt(newer, t, inToken0) < MIN_SHARE_BPS ? null : scaledAmount(amount, at(older, t), at(newer, t))
+  );
+  if (results.includes(null)) return null;
+  return results[0] < results[1] ? results[0] : results[1];
 }
 
 module.exports = {
@@ -139,5 +150,7 @@ module.exports = {
   partsAt,
   bonusFor,
   scaledAmount,
-  escrowScaledAmount,
+  MIN_SHARE_BPS,
+  shareBpsAt,
+  escrowMovedAmount,
 };
