@@ -338,8 +338,7 @@ contract PositionValueTest is Test {
         tickB = int24(bound(tickB, TickMath.MIN_TICK, TickMath.MAX_TICK));
         tick = int24(bound(tick, TickMath.MIN_TICK, TickMath.MAX_TICK));
         (uint256 value, uint256 held) = libs.partsAt(liquidity, tickA, tickB, tick, inToken0);
-        (uint256 a0, uint256 a1) =
-            libs.amounts(libs.sqrtAt(tick), libs.sqrtAt(tickA), libs.sqrtAt(tickB), liquidity);
+        (uint256 a0, uint256 a1) = libs.amounts(libs.sqrtAt(tick), libs.sqrtAt(tickA), libs.sqrtAt(tickB), liquidity);
         assertEq(value, libs.valueAt(liquidity, tickA, tickB, tick, inToken0), "valueAt, to the wei");
         assertEq(held, inToken0 ? a0 : a1, "the chosen token's own amount");
         assertLe(held, value, "never more than the whole");
