@@ -3372,7 +3372,8 @@ describe(`LP staking — ${P.name} fork node (real ${P.asset.symbol}/${P.usdc.sy
       );
     });
 
-    it("E5 P3 on the real pool: two no-swap rebalances scale the bonus by the value that stayed", async function () {
+    it("E5 P3 on the real pool: two no-swap rebalances scale the bonus by the value and the ASSET that stayed", async function () {
+      await rpc.advance(provider, 1801); // the escrow prices at the 30-minute mean
       const twapTick = await settleTwap();
       const { tokenId: id0 } = await mintCampaignPosition("soulZapCaller", w.soulZapCaller.address);
       await chain.send(npm.connect(w.soulZapCaller).approve(adapterAddr, id0));
@@ -3395,20 +3396,23 @@ describe(`LP staking — ${P.name} fork node (real ${P.asset.symbol}/${P.usdc.sy
         const moved = chain.parseEvent(receipt, escrow.interface, escrowAddr, "BonusMoved");
         const tick = Number((await apeVault.previewTwap()).twapTick);
         expect(tick, "a no-swap rebalance does not move the TWAP").to.equal(twapTick);
-        const valueOld = pv.valueAt(
-          before.liquidity,
-          Number(before.tickLower),
-          Number(before.tickUpper),
+        const expected = pv.escrowScaledAmount(
+          amountBefore,
+          {
+            liquidity: before.liquidity,
+            tickLower: Number(before.tickLower),
+            tickUpper: Number(before.tickUpper),
+          },
+          { liquidity: rebalanced.liquidity, tickLower: range[0], tickUpper: range[1] },
           tick,
           bonusIsToken0
         );
-        const valueNew = pv.valueAt(rebalanced.liquidity, range[0], range[1], tick, bonusIsToken0);
 
         expect(moved.oldTokenId).to.equal(current);
         expect(moved.newTokenId).to.equal(rebalanced.newTokenId);
         expect(moved.beneficiary).to.equal(w.dave.address);
         expect(moved.previousAmount).to.equal(amountBefore);
-        expect(moved.newAmount).to.equal(pv.scaledAmount(amountBefore, valueOld, valueNew));
+        expect(moved.newAmount).to.equal(expected);
         expect(moved.newAmount).to.be.lessThan(amountBefore);
         const [gone] = await escrow.reservationOf(current);
         expect(gone).to.equal(C.ZERO_ADDRESS);

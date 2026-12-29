@@ -103,8 +103,9 @@ const RETUNED_TWAP_WINDOW = 400;
 const RETUNED_MAX_DEVIATION_TICKS = 400;
 
 // The on-chain rule (OracleHistory, one second per slot since 2026-11-20) is window + 1: the
-// 300 s window needs 301 and the retuned 400 s window needs 401, so the suites grow to 401.
-const OBSERVATION_CARDINALITY = 401;
+// 300 s window needs 301, the retuned 400 s window needs 401, and `BonusEscrow` needs 1,801 for its
+// constant 1,800 s (28 Dec 2026), so the suites grow to 1,801.
+const OBSERVATION_CARDINALITY = 1801;
 // Growing costs about 67,000 gas per new slot on the fork nodes (measured: 300 slots estimated at
 // 20.1 million gas) and one transaction may use at most 16,777,216 gas (EIP-7825), so the suites
 // grow in steps of 150 slots (about 10 million gas, 12 million with the send margin).
@@ -148,9 +149,9 @@ const SEED_HALF_WIDTH_TICKS = 6000;
 const SEED_ASSET = 10n ** 24n; // 1,000,000 tASSET
 const SEED_USDC = 5n * 10n ** 11n; // 500,000 tUSDC — the same value at 0.50
 
-/** Oracle warm-up: 8 round trips, 60 s apart, is 960 s of history for a 300 s window. */
+/** Oracle warm-up: 8 round trips, 120 s apart, is 1,920 s of history for the escrow's 1,800 s window. */
 const WARMUP_ROUNDS = 8;
-const WARMUP_STEP_SECONDS = 60;
+const WARMUP_STEP_SECONDS = 120;
 const WARMUP_SWAP_USDC = USDC(1_000);
 
 /** A9's fee generator. Bigger than the warm-up so the fees are visible, still in range. */

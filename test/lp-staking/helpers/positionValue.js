@@ -95,17 +95,39 @@ function valueAt(liquidity, tickLower, tickUpper, tick, inToken0) {
     : amount1 + mulDiv(mulDiv(amount0, sqrtP, Q96), sqrtP, Q96);
 }
 
+/** PositionValue.partsAt: `[value, held]`, the whole value and the chosen token's own amount in it. */
+function partsAt(liquidity, tickLower, tickUpper, tick, inToken0) {
+  const [amount0, amount1] = getAmountsForLiquidity(
+    getSqrtRatioAtTick(tick),
+    getSqrtRatioAtTick(tickLower),
+    getSqrtRatioAtTick(tickUpper),
+    liquidity
+  );
+  return [valueAt(liquidity, tickLower, tickUpper, tick, inToken0), inToken0 ? amount0 : amount1];
+}
+
 /** The adapter's bonus: value * bps / 10,000, zero below the campaign's minimum. */
 function bonusFor(value, bonusBps, minBonusAmount) {
   const bonus = (BigInt(value) * BigInt(bonusBps)) / 10_000n;
   return bonus < BigInt(minBonusAmount) ? 0n : bonus;
 }
 
-/** The escrow's rebalance scaling: min(amount, amount * new / old), zero when old is worth 0. */
+/** The value-only scaling of `V3BonusVault`: min(amount, amount * new / old), zero when old is worth 0. */
 function scaledAmount(amount, valueOld, valueNew) {
   if (valueOld === 0n) return 0n;
   if (valueNew >= valueOld) return amount;
   return (amount * valueNew) / valueOld;
+}
+
+/**
+ * `BonusEscrow`'s scaling since 2026-12-28: the new position counts with 2.5 times its bonus-token
+ * part, never more than its whole value. `older` / `newer` are `{ liquidity, tickLower, tickUpper }`.
+ */
+function escrowScaledAmount(amount, older, newer, tick, inToken0) {
+  const valueOld = valueAt(older.liquidity, older.tickLower, older.tickUpper, tick, inToken0);
+  const [valueNew, held] = partsAt(newer.liquidity, newer.tickLower, newer.tickUpper, tick, inToken0);
+  const counted = (held * 25_000n) / 10_000n;
+  return scaledAmount(amount, valueOld, counted < valueNew ? counted : valueNew);
 }
 
 module.exports = {
@@ -114,6 +136,8 @@ module.exports = {
   getSqrtRatioAtTick,
   getAmountsForLiquidity,
   valueAt,
+  partsAt,
   bonusFor,
   scaledAmount,
+  escrowScaledAmount,
 };

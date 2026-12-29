@@ -57,4 +57,24 @@ library PositionValue {
             ? amount0 + Math.mulDiv(Math.mulDiv(amount1, Q96, sqrtP), Q96, sqrtP)
             : amount1 + Math.mulDiv(Math.mulDiv(amount0, sqrtP, Q96), sqrtP, Q96);
     }
+
+    /// @notice {valueAt}, and beside it the part of that value that already IS the chosen token.
+    ///         `BonusEscrow` uses it for the NEW position of a rebalance. Same steps, same rounding:
+    ///         `value` equals {valueAt} for the same arguments.
+    /// @return value The whole position, expressed in the chosen token.
+    /// @return held The amount of the chosen token itself inside the position at `tick`.
+    function partsAt(uint128 liquidity, int24 tickLower, int24 tickUpper, int24 tick, bool inToken0)
+        internal
+        pure
+        returns (uint256 value, uint256 held)
+    {
+        uint160 sqrtP = TickMath.getSqrtRatioAtTick(tick);
+        (uint256 amount0, uint256 amount1) = LiquidityAmounts.getAmountsForLiquidity(
+            sqrtP, TickMath.getSqrtRatioAtTick(tickLower), TickMath.getSqrtRatioAtTick(tickUpper), liquidity
+        );
+        held = inToken0 ? amount0 : amount1;
+        value = inToken0
+            ? amount0 + Math.mulDiv(Math.mulDiv(amount1, Q96, sqrtP), Q96, sqrtP)
+            : amount1 + Math.mulDiv(Math.mulDiv(amount0, sqrtP, Q96), sqrtP, Q96);
+    }
 }

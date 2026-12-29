@@ -63,6 +63,12 @@ const DEFAULT_VALUATION_WINDOW = 1800n;
 /** The adapter's valuation-window bounds: OracleHistory.MIN_WINDOW / MAX_WINDOW, the vault's TWAP bounds. */
 const MIN_VALUATION_WINDOW = 300;
 const MAX_VALUATION_WINDOW = 3600;
+/**
+ * `BonusEscrow.VALUATION_WINDOW` (28 Dec 2026): the escrow prices a rebalance at the pool's 30-minute
+ * mean, a constant of the contract. Its constructor refuses a pool that cannot serve it (1,801 current
+ * slots and 1,800 s of history), whatever LP_APEBOND_VALUATION_WINDOW says.
+ */
+const ESCROW_VALUATION_WINDOW = 1800;
 
 /** The adapter's cliff floor when LP_APEBOND_MIN_CLIFF_SECONDS is unset: one day. */
 const DEFAULT_MIN_CLIFF_SECONDS = 86_400n;
@@ -765,6 +771,7 @@ module.exports = {
   readApeBondFlag,
   readMinCliff,
   readValuationWindow,
+  ESCROW_VALUATION_WINDOW,
   readAddress,
   readAddressList,
   readCampaign,

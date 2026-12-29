@@ -361,9 +361,14 @@ async function main() {
   const bonusHookGas = Number(process.env.LP_BONUS_HOOK_GAS || DEFAULT_BONUS_HOOK_GAS);
   const bonusListenerGas = Number(process.env.LP_BONUS_LISTENER_GAS || DEFAULT_BONUS_LISTENER_GAS);
   // The longest window this run configures on chain: the vault's and the zapper's TWAP window,
-  // and with the ApeBond route the adapter's valuation window (audit L-02, default 1800 s).
+  // and with the ApeBond route the adapter's valuation window (audit L-02, default 1800 s) and
+  // the escrow's own constant of 1800 s.
   const apeBondValuationWindow = apebond.readApeBondFlag() ? apebond.readValuationWindow() : null;
-  const oracleWindow = Math.max(twapWindow, apeBondValuationWindow || 0);
+  const oracleWindow = Math.max(
+    twapWindow,
+    apeBondValuationWindow || 0,
+    apeBondValuationWindow === null ? 0 : apebond.ESCROW_VALUATION_WINDOW
+  );
   const observationCardinality = Number(
     process.env.LP_OBSERVATION_CARDINALITY ||
       Math.max(DEFAULT_OBSERVATION_CARDINALITY, requiredCardinality(oracleWindow))

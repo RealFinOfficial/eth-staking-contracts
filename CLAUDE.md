@@ -125,7 +125,9 @@ An un-flagged run is byte-for-byte the stack above, with `bonusEscrow = 0`:
   `InsufficientFunds(needed, balance)` until the company funds the escrow — all or nothing. The
   bonus is **conditional on staying staked through the cliff**: the vault's `onUnstake` forfeits an
   active reservation (exists, not claimed, not forfeited, before `unlockAt`), and `onRebalance`
-  moves it to the new `tokenId` scaled by `min(1, valueNew / valueOld)` at the vault's TWAP; after
+  moves it to the new `tokenId` scaled by `min(1, min(valueNew, 2.5 x heldNew) / valueOld)` at the
+  pool's own 30-minute mean tick (`heldNew` = the $ASSET in the new position, rule of 2026-12-28: a
+  move to USDC only forfeits; `previewRebalance` shows it beforehand); after
   the cliff both hooks return at once and nothing can touch the bonus (a post-cliff rebalance
   leaves it under the OLD id). `recoverSurplus(to)` moves `balance − totalReserved` and
   `recoverSurplus(to, amount)` moves a named amount of it, reverting

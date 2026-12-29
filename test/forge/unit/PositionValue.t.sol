@@ -37,6 +37,14 @@ contract PositionValueLibs {
     {
         return PositionValue.valueAt(liquidity, lower, upper, tick, inToken0);
     }
+
+    function partsAt(uint128 liquidity, int24 lower, int24 upper, int24 tick, bool inToken0)
+        external
+        pure
+        returns (uint256, uint256)
+    {
+        return PositionValue.partsAt(liquidity, lower, upper, tick, inToken0);
+    }
 }
 
 /**
@@ -52,6 +60,8 @@ contract PositionValueLibs {
  *    - LiquidityAmounts on every branch, the argument-swap branches included;
  *    - valueAt below, inside and above the range, in both token orders, rounding DOWN against a
  *      rounding-UP twin, monotone and linear in liquidity, zero for zero liquidity;
+ *    - partsAt: the same value as valueAt for every input, beside the plain amount of the chosen
+ *      token (`BonusEscrow` counts it on the new position of a rebalance);
  *    - that valueAt can NOT overflow anywhere in its domain — every intermediate is at most
  *      about 6.3e57, far below 2^256 — so the fuzz runs over the whole of `uint128` liquidity
  *      and the whole tick range;
@@ -317,6 +327,24 @@ contract PositionValueTest is Test {
     /// @dev The two token orders agree: the token1 value is the token0 value at the price, to
     ///      rounding. Checked where both are large enough for a relative comparison to mean
     ///      something (a value of a few wei carries its rounding as a large fraction).
+    function testFuzz_PartsAt_IsTheSameValueAndTheChosenTokensAmount(
+        uint128 liquidity,
+        int24 tickA,
+        int24 tickB,
+        int24 tick,
+        bool inToken0
+    ) public view {
+        tickA = int24(bound(tickA, TickMath.MIN_TICK, TickMath.MAX_TICK));
+        tickB = int24(bound(tickB, TickMath.MIN_TICK, TickMath.MAX_TICK));
+        tick = int24(bound(tick, TickMath.MIN_TICK, TickMath.MAX_TICK));
+        (uint256 value, uint256 held) = libs.partsAt(liquidity, tickA, tickB, tick, inToken0);
+        (uint256 a0, uint256 a1) =
+            libs.amounts(libs.sqrtAt(tick), libs.sqrtAt(tickA), libs.sqrtAt(tickB), liquidity);
+        assertEq(value, libs.valueAt(liquidity, tickA, tickB, tick, inToken0), "valueAt, to the wei");
+        assertEq(held, inToken0 ? a0 : a1, "the chosen token's own amount");
+        assertLe(held, value, "never more than the whole");
+    }
+
     function testFuzz_ValueAt_TheTwoTokenOrdersAgree(uint128 liquidity, int24 tickA, int24 tickB, int24 tick)
         public
         view

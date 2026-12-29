@@ -7,6 +7,8 @@ import {BonusEscrowV2Mock} from "../../../contracts/lp-staking/mocks/BonusEscrow
 import {LPProxy} from "../../../contracts/lp-staking/deploy/LPProxy.sol";
 import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonusEscrowHooks.sol";
 import {PositionValue} from "../../../contracts/lp-staking/libraries/PositionValue.sol";
+import {LiquidityAmounts} from "../../../contracts/lp-staking/libraries/LiquidityAmounts.sol";
+import {OracleHistory} from "../../../contracts/lp-staking/libraries/OracleHistory.sol";
 import {TickMath} from "../../../contracts/lp-staking/libraries/TickMath.sol";
 import {HookToken} from "../utils/attackers/HostileTokens.sol";
 import {ReentrantReceiver} from "../utils/attackers/Receivers.sol";
@@ -87,6 +89,29 @@ contract BonusEscrowBranchesTest is ApeBondHarness {
         BonusEscrow usdcBook = _deployBonusEscrowProxy(address(usdcToken), address(vault), address(this), carol);
         assertEq(usdcBook.bonusIsToken0(), _usdcFirst(), "a USDC bonus values positions in the USDC side");
         assertEq(address(usdcBook.bonusToken()), address(usdcToken), "and records USDC as the bonus token");
+    }
+
+    /// @dev The pool is read from the vault, and the two figures of the rule are public.
+    function test_Constructor_ReadsThePoolFromTheVault() public view {
+        assertEq(address(book.pool()), address(poolMock), "the vault's own pool");
+        assertEq(book.VALUATION_WINDOW(), 1800, "30 minutes");
+        assertEq(book.HELD_MULTIPLIER_BPS(), 25_000, "2.5");
+    }
+
+    /// @dev Both halves of {OracleHistory-requireServes}, each at its boundary: an implementation
+    ///      whose pool could one day fail to serve the window can never exist.
+    function test_Constructor_RejectsAPoolThatCannotServeTheWindow() public {
+        poolMock.setObservationCardinality(1800);
+        vm.expectRevert(abi.encodeWithSelector(OracleHistory.CardinalityTooLow.selector, uint16(1800), 1801));
+        new BonusEscrow(IERC20(address(asset)), address(vault));
+
+        poolMock.setObservationCardinality(1801);
+        poolMock.setHistorySeconds(1799);
+        vm.expectRevert(abi.encodeWithSelector(OracleHistory.HistoryTooShort.selector, uint32(1800)));
+        new BonusEscrow(IERC20(address(asset)), address(vault));
+
+        poolMock.setHistorySeconds(1800);
+        assertEq(address(new BonusEscrow(IERC20(address(asset)), address(vault)).pool()), address(poolMock));
     }
 
     /// @dev A bare implementation must be inert: its initializers are burnt in its constructor.
@@ -617,22 +642,167 @@ contract BonusEscrowBranchesTest is ApeBondHarness {
         book.onRebalance(ID1, ID2, _old(), _old());
     }
 
-    /// @dev The price both positions are valued at is the vault's TWAP, not the spot tick: with
-    ///      spot pushed away and the TWAP left alone, the scaling is the TWAP's.
+    /// @dev The price both positions are valued at is the pool's mean, not the spot tick: with
+    ///      spot pushed away and the mean left alone, the scaling is the mean's.
     function test_OnRebalance_ValuesBothPositionsAtTheTwapNotTheSpot() public {
         _reserve(ID1, alice, BONUS, UNLOCK);
         poolMock.setTicks(900, 0); // spot far off, TWAP 0
         IBonusEscrowHooks.Snapshot memory shifted = IBonusEscrowHooks.Snapshot({
             tickLower: CAMPAIGN_TICK_LOWER + 600, tickUpper: CAMPAIGN_TICK_UPPER + 600, liquidity: OLD_LIQUIDITY
         });
-        uint256 expected = Math.mulDiv(BONUS, _value(shifted), _value(_old()));
-        if (_value(shifted) >= _value(_old())) expected = BONUS;
+        uint256 expected = _expectedAmount(BONUS, _old(), shifted);
+        poolMock.setTicks(900, 900);
+        assertTrue(expected != _expectedAmount(BONUS, _old(), shifted), "at the spot tick it would differ");
+        poolMock.setTicks(900, 0);
 
         vm.prank(address(vault));
         book.onRebalance(ID1, ID2, _old(), shifted);
 
         (, uint256 amount,,,) = book.reservationOf(ID2);
         assertEq(amount, expected, "valued at the TWAP tick");
+    }
+
+    // ──────────────────────── The $ASSET part (2026-12-28) ─────
+
+    /// @dev The gap this rule closes: a move to a range with no $ASSET in it, worth as much as the
+    ///      old position or far more, forfeits the whole bonus. Moving back does not restore it.
+    function test_OnRebalance_AMoveToUsdcOnlyForfeitsForGood() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        IBonusEscrowHooks.Snapshot memory usdcOnly = _at(-2400, -1200, OLD_LIQUIDITY * 10);
+        assertGt(_value(usdcOnly), _value(_old()), "worth more than the old position");
+        assertEq(_held(usdcOnly), 0, "and none of it is ASSET");
+
+        vm.expectEmit(true, true, true, true, address(book));
+        emit BonusEscrow.BonusMoved(ID1, ID2, alice, BONUS, 0);
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), usdcOnly);
+        (, uint256 amount,,, bool forfeited) = book.reservationOf(ID2);
+        assertEq(amount, 0, "nothing left");
+        assertTrue(forfeited, "forfeited");
+        assertEq(book.totalReserved(), 0, "all of it released");
+
+        vm.prank(address(vault));
+        book.onRebalance(ID2, ID3, usdcOnly, _old());
+        (address back,,,,) = book.reservationOf(ID3);
+        assertEq(back, address(0), "a forfeited record never moves again");
+        vm.warp(UNLOCK);
+        vm.expectRevert(abi.encodeWithSelector(BonusEscrow.Forfeited.selector, ID2));
+        book.claim(ID2);
+    }
+
+    /// @dev The other one-sided range keeps the bonus: the holder carries the whole price risk.
+    function test_OnRebalance_AMoveToAssetOnlyKeepsTheAmount() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        IBonusEscrowHooks.Snapshot memory assetOnly = _at(1200, 2400, OLD_LIQUIDITY * 3);
+        assertGe(_value(assetOnly), _value(_old()), "no value taken out");
+        assertEq(_held(assetOnly), _value(assetOnly), "all of it ASSET");
+
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), assetOnly);
+        (, uint256 amount,,,) = book.reservationOf(ID2);
+        assertEq(amount, BONUS, "kept in full");
+    }
+
+    /**
+     * @dev The table of the rule. Every new position is worth exactly the old one (liquidity
+     *      solved for it), so only its ASSET share decides: 40 % and more keep everything, 30 %
+     *      keep 75 %, 20 % keep half.
+     */
+    function test_OnRebalance_TheAssetShareTable() public {
+        _assertShare(-1200, 1200, 0.5e18, BONUS);
+        _assertShare(-1800, 1260, 0.41e18, BONUS);
+        _assertShare(-1400, 600, 0.3e18, 75e18);
+        _assertShare(-1200, 300, 0.2e18, 50e18);
+        _assertShare(-1200, 60, 0.05e18, 12.5e18);
+    }
+
+    /// @dev Both reductions at once: half the value left, and only 30 % of that in ASSET.
+    function test_OnRebalance_LessValueAndLessAssetReduceTogether() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        IBonusEscrowHooks.Snapshot memory newer = _sameValue(-1400, 600);
+        newer.liquidity /= 2;
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), newer);
+        (, uint256 amount,,,) = book.reservationOf(ID2);
+        assertEq(amount, _expectedAmount(BONUS, _old(), newer), "the formula, to the wei");
+        assertApproxEqRel(amount, 37.5e18, 0.02e18, "about 37.5 %");
+    }
+
+    /// @dev An old position the market has turned into USDC only is not held against its owner:
+    ///      re-centring it keeps the bonus.
+    function test_OnRebalance_ReCentringAPositionTheMarketLeftInUsdcKeepsTheAmount() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        IBonusEscrowHooks.Snapshot memory older = _at(-4800, -2400, OLD_LIQUIDITY);
+        assertEq(_held(older), 0, "the price rose above the old range");
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1200, 1200, OLD_LIQUIDITY);
+        assertGe(_value(newer), _value(older), "re-centred with its whole value");
+
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, older, newer);
+        (, uint256 amount,,,) = book.reservationOf(ID2);
+        assertEq(amount, BONUS, "kept in full");
+    }
+
+    /// @dev A price held down for the last 5 minutes fills the vault's window but only a sixth of
+    ///      the escrow's: a narrow range around the pushed price is USDC only at the 30-minute mean.
+    function test_OnRebalance_APriceHeldForFiveMinutesDoesNotBuyTheBonus() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        poolMock.setRecentTick(_tk(-1200), 300);
+        IBonusEscrowHooks.Snapshot memory narrow = _at(-1620, -780, OLD_LIQUIDITY * 10);
+        (, uint256 heldAtFive) = PositionValue.partsAt(
+            narrow.liquidity, narrow.tickLower, narrow.tickUpper, _tk(-1200), _assetIsToken0()
+        );
+        assertGt(heldAtFive, 0, "at the 5-minute mean the range is half ASSET");
+
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), narrow);
+        (, uint256 amount,,, bool forfeited) = book.reservationOf(ID2);
+        assertEq(amount, 0, "at the 30-minute mean it holds none");
+        assertTrue(forfeited, "forfeited");
+    }
+
+    /// @dev The window is the escrow's own: the vault's operator cannot shorten it.
+    function test_OnRebalance_IgnoresTheVaultsTwapParameters() public {
+        poolMock.setRecentTick(_tk(-1200), 300);
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1800, 600, OLD_LIQUIDITY);
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        (, uint256 atDefault) = book.previewRebalance(ID1, _old(), newer);
+        vm.prank(vault.operator());
+        vault.setTwapParams(300, 953);
+        (, uint256 atShort) = book.previewRebalance(ID1, _old(), newer);
+        vm.prank(vault.operator());
+        vault.setTwapParams(3600, 953);
+        (, uint256 atLong) = book.previewRebalance(ID1, _old(), newer);
+        assertEq(atShort, atDefault, "a 5-minute vault window changes nothing");
+        assertEq(atLong, atDefault, "nor does an hour");
+    }
+
+    // ──────────────────────── previewRebalance ─────────────────
+
+    /// @dev What a site shows is what the vault's report then does, and the view changes nothing.
+    function test_PreviewRebalance_IsWhatTheRebalanceDoes() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        IBonusEscrowHooks.Snapshot memory newer = _sameValue(-1400, 600);
+        (uint256 amount, uint256 newAmount) = book.previewRebalance(ID1, _old(), newer);
+        assertEq(amount, BONUS, "the recorded amount");
+        assertEq(book.totalReserved(), BONUS, "a view");
+
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), newer);
+        (, uint256 moved,,,) = book.reservationOf(ID2);
+        assertEq(moved, newAmount, "exactly the previewed amount");
+    }
+
+    /// @dev A reservation a rebalance would not touch is previewed unchanged, oracle or not.
+    function test_PreviewRebalance_AnInactiveReservationIsUnchangedWithTheOracleDown() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        vm.warp(UNLOCK);
+        poolMock.setObserveReverts(true);
+        (uint256 amount, uint256 newAmount) = book.previewRebalance(ID1, _old(), _at(-2400, -1200, 1));
+        assertEq(amount, BONUS, "matured");
+        assertEq(newAmount, BONUS, "and untouched by any move");
+        (amount, newAmount) = book.previewRebalance(UNKNOWN, _old(), _old());
+        assertEq(amount + newAmount, 0, "nothing under an unknown id");
     }
 
     // ──────────────────────── recoverSurplus ───────────────────
@@ -991,6 +1161,8 @@ contract BonusEscrowBranchesTest is ApeBondHarness {
 
         (, uint256 moved,,, bool forfeited) = book.reservationOf(ID2);
         assertLe(moved, amount, "never more than reserved");
+        assertEq(moved, _expectedAmount(amount, older, newer), "the formula, to the wei");
+        if (_held(newer) == 0) assertEq(moved, 0, "no ASSET in the new position, no bonus (I9)");
         assertEq(book.totalReserved(), moved, "what is owed is exactly what moved");
         assertEq(forfeited, moved == 0, "forfeited exactly when nothing is left");
     }
@@ -1016,9 +1188,65 @@ contract BonusEscrowBranchesTest is ApeBondHarness {
         });
     }
 
-    /// @dev What the escrow values a snapshot at: the pool mock's TWAP tick, in token0 (ASSET).
+    /// @dev What the escrow values a snapshot at: the pool mock's TWAP tick, in ASSET.
     function _value(IBonusEscrowHooks.Snapshot memory s) private view returns (uint256) {
-        return PositionValue.valueAt(s.liquidity, s.tickLower, s.tickUpper, poolMock.twapTick(), true);
+        return PositionValue.valueAt(s.liquidity, s.tickLower, s.tickUpper, poolMock.twapTick(), _assetIsToken0());
+    }
+
+    /// @dev A snapshot on a range written for ASSET as token0, in the pool's real order.
+    function _at(int24 lower, int24 upper, uint128 liquidity)
+        private
+        view
+        returns (IBonusEscrowHooks.Snapshot memory s)
+    {
+        (s.tickLower, s.tickUpper) = _band(lower, upper);
+        s.liquidity = liquidity;
+    }
+
+    /// @dev The ASSET inside a snapshot at the pool mock's TWAP tick, straight from Uniswap's math.
+    function _held(IBonusEscrowHooks.Snapshot memory s) private view returns (uint256) {
+        (uint256 amount0, uint256 amount1) = LiquidityAmounts.getAmountsForLiquidity(
+            TickMath.getSqrtRatioAtTick(poolMock.twapTick()),
+            TickMath.getSqrtRatioAtTick(s.tickLower),
+            TickMath.getSqrtRatioAtTick(s.tickUpper),
+            s.liquidity
+        );
+        return _assetIsToken0() ? amount0 : amount1;
+    }
+
+    /// @dev The rule of 2026-12-28, written out beside the contract's own code.
+    function _expectedAmount(
+        uint256 amount,
+        IBonusEscrowHooks.Snapshot memory older,
+        IBonusEscrowHooks.Snapshot memory newer
+    ) private view returns (uint256) {
+        uint256 valueOld = _value(older);
+        if (valueOld == 0) return 0;
+        uint256 counted = _held(newer) * 5 / 2;
+        if (_value(newer) < counted) counted = _value(newer);
+        return counted >= valueOld ? amount : Math.mulDiv(amount, counted, valueOld);
+    }
+
+    /// @dev A position on the range worth the old one, to a few wei above.
+    function _sameValue(int24 lower, int24 upper) private view returns (IBonusEscrowHooks.Snapshot memory s) {
+        s = _at(lower, upper, OLD_LIQUIDITY);
+        s.liquidity = uint128(Math.mulDiv(OLD_LIQUIDITY, _value(_old()), _value(s), Math.Rounding.Ceil) + 1e6);
+    }
+
+    /// @dev One row of the table: the range's ASSET share, and what a same-value move keeps.
+    function _assertShare(int24 lower, int24 upper, uint256 share, uint256 kept) private {
+        uint256 snapshot = vm.snapshotState();
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        IBonusEscrowHooks.Snapshot memory newer = _sameValue(lower, upper);
+        assertApproxEqRel(_held(newer) * 1e18 / _value(newer), share, 0.03e18, "the row's ASSET share");
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), newer);
+        (, uint256 amount,,, bool forfeited) = book.reservationOf(ID2);
+        assertEq(amount, _expectedAmount(BONUS, _old(), newer), "the formula, to the wei");
+        if (kept == BONUS) assertEq(amount, BONUS, "kept in full");
+        else assertApproxEqRel(amount, kept, 0.03e18, "about the table's figure");
+        assertFalse(forfeited, "live");
+        vm.revertToState(snapshot);
     }
 
     /**

@@ -77,6 +77,8 @@ contract BonusEscrowHandler is Test {
     uint256 public i6Violations;
     uint256 public i7Violations;
     uint256 public i8Violations;
+    uint256 public i9Violations;
+    uint256 public movesWithoutAsset;
 
     uint256 public funded;
     uint256 public paidOut;
@@ -188,6 +190,7 @@ contract BonusEscrowHandler is Test {
         npm.setMintConsumeBps(bound(consumeSeed, 1_000, 10_000));
         (address b, uint256 amountBefore,,,) = escrow.reservationOf(tokenId);
         bool wasActive = escrow.isActive(tokenId);
+        uint256 valueOld = _worth(tokenId);
 
         vm.prank(staker);
         try vault.rebalance(tokenId, lower, upper, _noSwap(), block.timestamp + 1) returns (uint256 newId) {
@@ -197,6 +200,7 @@ contract BonusEscrowHandler is Test {
                 ceiling[newId] = amountBefore;
                 (address nb,,,,) = escrow.reservationOf(newId);
                 if (nb != b) ++i2Violations; // the beneficiary is carried, never changed
+                _checkI9(newId, amountBefore, valueOld);
             }
         } catch {}
         npm.setMintConsumeBps(10_000);
@@ -425,6 +429,26 @@ contract BonusEscrowHandler is Test {
         return (false, 0, address(0));
     }
 
+    /// @dev The position's value in ASSET at the pool's mean, before its liquidity is withdrawn.
+    function _worth(uint256 tokenId) internal view returns (uint256) {
+        (,,,,, int24 lower, int24 upper, uint128 liquidity,,,,) = npm.positions(tokenId);
+        return PositionValue.valueAt(liquidity, lower, upper, pool.twapTick(), escrow.bonusIsToken0());
+    }
+
+    /// @dev I9: after a move the amount is at most `before x 2.5 x held / valueOld`.
+    function _checkI9(uint256 newId, uint256 amountBefore, uint256 valueOld) internal {
+        (,,,,, int24 lower, int24 upper, uint128 liquidity,,,,) = npm.positions(newId);
+        (, uint256 held) =
+            PositionValue.partsAt(liquidity, lower, upper, pool.twapTick(), escrow.bonusIsToken0());
+        (, uint256 amount,,, bool forfeited) = escrow.reservationOf(newId);
+        if (held == 0) {
+            ++movesWithoutAsset;
+            if (amount != 0 || !forfeited) ++i9Violations;
+        } else if (valueOld == 0 ? amount != 0 : amount * valueOld * 2 > amountBefore * held * 5) {
+            ++i9Violations;
+        }
+    }
+
     function _range(uint256 seed) internal pure returns (int24, int24) {
         uint256 r = seed % 5;
         if (r == 0) return (-1200, 1200);
@@ -460,6 +484,8 @@ contract BonusEscrowHandler is Test {
  *       is free; `recoverSurplus(to, amount)` pays exactly `amount` and leaves at least
  *       `totalReserved`, or refuses (zero amount, more than the surplus, nothing free) and
  *       moves nothing. Through either owner action the balance never drops below `totalReserved`.
+ *    I9 a move before the cliff leaves at most `amount x 2.5 x held / valueOld`: a new position
+ *       with no $ASSET in it keeps no bonus (the rule of 2026-12-28).
  *  And the conservation identity: escrow balance = funded - paid - recovered.
  */
 contract BonusEscrowInvariantsTest is ApeBondHarness {
@@ -517,6 +543,10 @@ contract BonusEscrowInvariantsTest is ApeBondHarness {
             (, uint256 amount,,,) = escrow.reservationOf(ids[i]);
             assertLe(amount, handler.ceiling(ids[i]), "I2: never above its reserve-time ceiling");
         }
+    }
+
+    function invariant_I9_NoAssetNoBonus() public view {
+        assertEq(handler.i9Violations(), 0, "I9: a move kept more than 2.5 x its ASSET");
     }
 
     function invariant_I3_ActiveReservationsSitInTheVaultForTheirBeneficiary() public view {

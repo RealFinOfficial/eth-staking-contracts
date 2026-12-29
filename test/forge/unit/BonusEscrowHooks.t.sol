@@ -19,8 +19,11 @@ import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonus
  *    - THE LOOP (P2): buy and unstake in one transaction -> the bonus is forfeited, `totalReserved`
  *      drops, and a claim after the cliff reverts `Forfeited`.
  *    - THE WITHDRAWAL (P3): the document's two no-swap rebalances, on real liquidity math at
- *      $0.25 -> the bonus falls to ~50 %, then to ~0.3 %. A value-keeping rebalance keeps the
- *      amount; a rebalance that compounds fees does not raise it.
+ *      $0.25. The first leaves half the value, almost all of it USDC; by the rule of 2026-12-28
+ *      the bonus falls to ~0.7 %, not to the ~50 % of the value rule, then to almost nothing. A
+ *      value-keeping rebalance keeps the amount; one that compounds fees does not raise it.
+ *    - USDC ONLY (2026-12-28): a re-range below the $ASSET price forfeits the bonus, the position
+ *      stays staked and stays the holder's.
  *    - AFTER THE CLIFF (D3): unstake -> claim, rebalance -> claim under the OLD id,
  *      unstake -> stake -> claim — all pay the full amount.
  *    - THE ORACLE: a position with no reservation (or a matured one) rebalances with `observe`
@@ -155,13 +158,36 @@ contract BonusEscrowHooksTest is ApeBondHarness {
         console.log("P3 vector: bonus after rebalance 1, ppm of the original", ppm1);
         console.log("P3 vector: bonus after rebalance 2, ppm of the original", ppm2);
         console.log("P3 vector: value left after rebalance 2, ppm", _mathValue(v.id2) * 1e6 / v.value0);
-        assertGe(ppm1, 495_000, "about 50 % after the first");
-        assertLe(ppm1, 510_000, "about 50 % after the first");
-        assertGe(ppm2, 2_500, "about 0.3 % after the second");
-        assertLe(ppm2, 3_500, "about 0.3 % after the second");
-        // The bonus tracks the value that stayed staked, to rounding.
-        assertApproxEqRel(v.bonus2 * 10_000 / BONUS_BPS, _mathValue(v.id2), 0.001e18, "bonus = 10 % of what is left");
+        // Half the value stays after the first, but only ~0.3 % of the start value is ASSET, and
+        // 2.5 times that is what counts.
+        assertGe(ppm1, 6_500, "about 0.7 % after the first");
+        assertLe(ppm1, 8_000, "about 0.7 % after the first");
+        assertLe(ppm2, 100, "under 0.01 % after the second");
+        assertLt(v.bonus2 * 10_000 / BONUS_BPS, _mathValue(v.id2), "less than 10 % of the value that is left");
         assertEq(mathEscrow.totalReserved(), v.bonus2, "totalReserved is the scaled amount");
+    }
+
+    /// @dev The gap of 2026-12-28 through the real vault on real liquidity math: the range sits
+    ///      wholly below the $ASSET price, so the mint takes USDC only and the ASSET is refunded.
+    function test_Rebalance_ToUsdcOnlyForfeitsTheBonusAndKeepsTheStake() public {
+        uint256 id0 = _buyDocumentPosition(alice);
+        (int24 lower, int24 upper) = _band(PRICE_TICK - 3_000, PRICE_TICK - 300);
+        uint256 assetBefore = asset.balanceOf(alice);
+
+        vm.prank(alice);
+        uint256 id1 = mathVault.rebalance(id0, lower, upper, _noSwap(), FAR_DEADLINE);
+
+        assertApproxEqRel(asset.balanceOf(alice) - assetBefore, START_ASSET, 0.001e18, "all the ASSET came back");
+        (address beneficiary, uint256 amount,,, bool forfeited) = mathEscrow.reservationOf(id1);
+        assertEq(beneficiary, alice, "the record followed the position");
+        assertEq(amount, 0, "with nothing in it");
+        assertTrue(forfeited, "forfeited");
+        assertEq(mathEscrow.totalReserved(), 0, "nothing owed");
+        assertEq(mathVault.stakerOf(id1), alice, "the position itself is untouched");
+
+        vm.prank(alice);
+        mathVault.unstake(id1);
+        assertEq(mathNpm.ownerOf(id1), alice, "and leaves whenever its holder asks");
     }
 
     /// @dev Re-ranging into the same range with the same tokens keeps the value to rounding, and

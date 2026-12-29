@@ -11,19 +11,19 @@ import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 
 import "./interfaces/IBonusEscrowHooks.sol";
+import "./interfaces/IUniswapV3Pool.sol";
+import "./libraries/OracleHistory.sol";
 import "./libraries/PositionValue.sol";
 
-/// @dev The three calls the escrow makes into the vault. Declared locally, like the adapter's own
-///      copy, so the escrow never imports the core contract.
+/// @dev The three reads the escrow's constructor makes from the vault; nothing is read from it
+///      afterwards. Declared locally, like the adapter's own copy, so the escrow never imports the
+///      core contract.
 interface IBonusEscrowVault {
     function token0() external view returns (address);
 
     function token1() external view returns (address);
 
-    function previewTwap()
-        external
-        view
-        returns (int24 currentTick, int24 twapTick, int24 maxDeviationTicks, bool withinBounds);
+    function pool() external view returns (address);
 }
 
 /**
@@ -52,11 +52,16 @@ interface IBonusEscrowVault {
  *      amount becomes zero and `forfeited` is set. The record stays, so the same NFT can never
  *      carry a second bonus ({DuplicateReservation}).
  *    - {onRebalance} of an active reservation MOVES it to the new `tokenId` and SCALES it by
- *      `min(1, valueNew / valueOld)`, both positions valued with {PositionValue-valueAt} at the
- *      vault's TWAP tick (P3; the deviation flag is not consulted — both are valued at the same
- *      price). The bonus never increases. A rebalance that keeps the value keeps the amount; one
- *      that returns tokens to the staker reduces it in proportion; one that leaves nothing
- *      forfeits it.
+ *
+ *          min(1, min(valueNew, 2.5 x heldNew) / valueOld)
+ *
+ *      where `heldNew` is the bonus token ($ASSET) inside the NEW position, and all three are
+ *      taken at ONE price: the pool's own mean tick over {VALUATION_WINDOW}, 30 minutes (P3, and
+ *      the rule of 2026-12-28). The bonus never increases. A rebalance that keeps the value and
+ *      leaves 40 % or more of it in $ASSET keeps the amount; one that returns tokens to the staker,
+ *      or leaves less in $ASSET, reduces it in proportion; one that leaves no $ASSET forfeits it.
+ *      Until 2026-12-28 only the value counted, so a holder could move to a USDC-only range,
+ *      drop the price risk the bonus is paid for, and keep about 99 % of it.
  *    - On a reservation that is NOT active both hooks return at once and read no oracle. That one
  *      rule is D3: after the cliff nothing the vault reports can touch the bonus — a rebalance
  *      after the cliff leaves the reservation under the OLD `tokenId`, and {claim} is called with
@@ -78,10 +83,11 @@ interface IBonusEscrowVault {
  *  Sepolia test stack #5 escrow, which keyed by purchase id, is abandoned rather than upgraded,
  *  so nothing had to be appended around an old layout.
  *
- *  IMMUTABLES. `bonusToken`, `vault` and `bonusIsToken0` live in the implementation's bytecode. The
- *  constructor proves the bonus token is one of the vault's two pool tokens — the value of a
- *  position can only be expressed in one of them — and an upgrade that changed any of the three
- *  would be a different program, not a fix.
+ *  IMMUTABLES. `bonusToken`, `vault`, `bonusIsToken0` and `pool` live in the implementation's
+ *  bytecode. The constructor proves the bonus token is one of the vault's two pool tokens — the
+ *  value of a position can only be expressed in one of them — reads the pool from the vault, and
+ *  proves the pool can serve {VALUATION_WINDOW} now and forever after. An upgrade that changed any
+ *  of the four would be a different program, not a fix.
  *
  *  INVARIANTS (B.3 document §5.6, plus I8):
  *    I1 `totalReserved` = sum of `amount` over reservations neither claimed nor forfeited.
@@ -94,6 +100,8 @@ interface IBonusEscrowVault {
  *    I6 at most one reservation is ever created for a given `tokenId`.
  *    I7 after `unlockAt`, only {claim} changes a reservation.
  *    I8 a claim pays exactly `amount` from a balance >= `amount`, or reverts and changes nothing.
+ *    I9 a rebalance before the cliff never leaves more than
+ *       `amount x 2.5 x heldNew / valueOld`: no $ASSET in the new position, no bonus.
  */
 contract BonusEscrow is
     Initializable,
@@ -132,7 +140,7 @@ contract BonusEscrow is
     error AlreadyClaimed(uint256 tokenId);
 
     /// @dev The reservation under `tokenId` was forfeited (an exit before the cliff, or a
-    ///      rebalance that left the position with no value).
+    ///      rebalance that left the position with no bonus token in it).
     error Forfeited(uint256 tokenId);
 
     /// @dev The cliff has not passed yet. `unlockAt` is the reservation's own.
@@ -151,19 +159,37 @@ contract BonusEscrow is
     /// @dev `renounceOwnership` is disabled: it would freeze the upgrade path forever.
     error RenounceDisabled();
 
+    // ──────────────────────── Constants ────────────────────────
+
+    /// @notice The window whose mean tick prices both positions of a rebalance, in seconds. The
+    ///         adapter prices the deposit over the same 30 minutes. Read from the pool directly, so
+    ///         the vault's operator-tier `setTwapParams` has no say in it.
+    uint32 public constant VALUATION_WINDOW = 1800;
+
+    /// @notice How much of the NEW position counts for the bonus: its bonus-token part times this,
+    ///         and never more than its whole value. 25,000 bps = 2.5, so a position with 40 % or
+    ///         more of its value in the bonus token counts in full and one with none counts for zero.
+    uint256 public constant HELD_MULTIPLIER_BPS = 25_000;
+
+    /// @dev 100 %.
+    uint256 private constant BPS = 10_000;
+
     // ──────────────────────── Immutables ───────────────────────
 
     /// @notice The token every bonus is denominated and paid in ($ASSET).
     /// @dev Implementation bytecode, not proxy storage — see the contract note.
     IERC20 public immutable bonusToken;
 
-    /// @notice The vault (the PROXY) whose notifications this escrow accepts, and whose TWAP it
-    ///         values a rebalanced position at.
+    /// @notice The vault (the PROXY) whose notifications this escrow accepts.
     /// @dev Implementation bytecode, not proxy storage — see the contract note.
     address public immutable vault;
 
     /// @notice True when the bonus token is the pool's token0; positions are valued in it.
     bool public immutable bonusIsToken0;
+
+    /// @notice The vault's Uniswap V3 pool, whose mean tick prices a rebalanced position.
+    /// @dev Implementation bytecode, not proxy storage — see the contract note.
+    IUniswapV3Pool public immutable pool;
 
     // ──────────────────────── Storage ──────────────────────────
 
@@ -179,7 +205,7 @@ contract BonusEscrow is
         uint64 unlockAt;
         /// True once paid. Set BEFORE the transfer.
         bool claimed;
-        /// True once lost: an exit before the cliff, or a rebalance that left no value.
+        /// True once lost: an exit before the cliff, or a rebalance that left no bonus token.
         bool forfeited;
         /// The bonus, in `bonusToken` units. Zero once forfeited.
         uint256 amount;
@@ -226,8 +252,9 @@ contract BonusEscrow is
     event BonusForfeited(uint256 indexed tokenId, address indexed beneficiary, uint256 amount);
 
     /// @notice A bonus followed its position to a new NFT through a rebalance before the cliff,
-    ///         scaled by the share of the position's value that stayed staked. `newAmount` is
-    ///         never above `previousAmount`; zero means the reservation is now forfeited.
+    ///         scaled by the value that stayed staked and by how much of it is the bonus token.
+    ///         `newAmount` is never above `previousAmount`; zero means the reservation is now
+    ///         forfeited.
     event BonusMoved(
         uint256 indexed oldTokenId,
         uint256 indexed newTokenId,
@@ -254,7 +281,10 @@ contract BonusEscrow is
      *         directly; the proxy in front of it runs {initialize}.
      * @param bonusToken_ The token every bonus is paid in. Must be one of the vault's pool tokens.
      * @param vault_ The vault PROXY whose notifications this escrow accepts.
-     * @dev `_disableInitializers()` stops anyone from initialising the bare implementation.
+     * @dev The pool is read from the vault, never configured, and must hold the history of
+     *      {VALUATION_WINDOW} ({OracleHistory-requireServes}, the rule of audit L-04), so
+     *      {onRebalance} can never revert for a lack of it. `_disableInitializers()` stops anyone
+     *      from initialising the bare implementation.
      */
     constructor(IERC20 bonusToken_, address vault_) {
         if (address(bonusToken_) == address(0) || vault_ == address(0)) revert ZeroAddress();
@@ -267,8 +297,12 @@ contract BonusEscrow is
             revert BonusTokenNotInPool(address(bonusToken_), token0_, token1_);
         }
 
+        IUniswapV3Pool pool_ = IUniswapV3Pool(IBonusEscrowVault(vault_).pool());
+        OracleHistory.requireServes(pool_, VALUATION_WINDOW);
+
         bonusToken = bonusToken_;
         vault = vault_;
+        pool = pool_;
 
         _disableInitializers();
     }
@@ -332,6 +366,26 @@ contract BonusEscrow is
         return _isActive(_escrowStorage().reservations[tokenId]);
     }
 
+    /**
+     * @notice What a rebalance of `tokenId` from `old_` to `new_` would leave of its bonus right now.
+     * @param tokenId The staked position.
+     * @param old_ The position as it stands (range and liquidity, from the position manager).
+     * @param new_ The range the holder chose and the liquidity the mint would produce.
+     * @return amount The bonus as recorded.
+     * @return newAmount The bonus after the move; zero means it would be forfeited for good.
+     * @dev For a site to show before the wallet signs. A rebalance does not touch a reservation
+     *      that is not active, so both figures are then the recorded amount and no oracle is read.
+     */
+    function previewRebalance(uint256 tokenId, Snapshot calldata old_, Snapshot calldata new_)
+        external
+        view
+        returns (uint256 amount, uint256 newAmount)
+    {
+        Reservation storage r = _escrowStorage().reservations[tokenId];
+        amount = r.amount;
+        newAmount = _isActive(r) ? _scaled(amount, old_, new_) : amount;
+    }
+
     // ──────────────────────── Adapter function ─────────────────
 
     /**
@@ -389,9 +443,9 @@ contract BonusEscrow is
      *         staker. `old_` is the old position as it was before its liquidity was withdrawn;
      *         `new_` is the new position as minted.
      * @dev Vault only, called with no `try` (the rebalance fails closed). An inactive reservation
-     *      returns at once and reads NO oracle. An active one is valued twice at ONE price — the
-     *      vault's TWAP tick, deviation flag not consulted — and scaled by `min(1, new / old)`:
-     *      the bonus never increases, and a position worth nothing at the TWAP keeps nothing.
+     *      returns at once and reads NO oracle. An active one is scaled by {_scaled}, both positions
+     *      at ONE price, the pool's mean tick over {VALUATION_WINDOW}: the bonus never increases, and
+     *      a new position with no bonus token in it at that price keeps nothing.
      *      The record moves to `newTokenId` (forfeited when the scaled amount is zero) and is
      *      deleted under `oldTokenId`, an NFT the vault burns in this same transaction.
      */
@@ -536,17 +590,27 @@ contract BonusEscrow is
         return r.beneficiary != address(0) && !r.claimed && !r.forfeited && block.timestamp < r.unlockAt;
     }
 
-    /// @dev `min(amount, amount x valueNew / valueOld)`, both positions valued at the vault's TWAP
-    ///      tick with {PositionValue-valueAt}; zero when the old position is worth nothing.
+    /**
+     * @dev What the bonus keeps after a rebalance:
+     *
+     *          amount x min(1, min(valueNew, 2.5 x heldNew) / valueOld)
+     *
+     *      all three at the pool's mean tick over {VALUATION_WINDOW}; `heldNew` is the bonus token
+     *      inside the NEW position. The OLD position counts with its whole value on purpose: its mix
+     *      is the market's doing and not the holder's, so re-centring after a price move costs
+     *      nothing. Zero when the old position is worth nothing. Rounds down.
+     */
     function _scaled(uint256 amount, Snapshot calldata old_, Snapshot calldata new_) private view returns (uint256) {
-        (, int24 twapTick,,) = IBonusEscrowVault(vault).previewTwap();
+        int24 tick = OracleHistory.meanTick(pool, VALUATION_WINDOW);
 
-        uint256 valueOld =
-            PositionValue.valueAt(old_.liquidity, old_.tickLower, old_.tickUpper, twapTick, bonusIsToken0);
+        uint256 valueOld = PositionValue.valueAt(old_.liquidity, old_.tickLower, old_.tickUpper, tick, bonusIsToken0);
         if (valueOld == 0) return 0;
-        uint256 valueNew =
-            PositionValue.valueAt(new_.liquidity, new_.tickLower, new_.tickUpper, twapTick, bonusIsToken0);
-        if (valueNew >= valueOld) return amount;
-        return Math.mulDiv(amount, valueNew, valueOld);
+
+        (uint256 valueNew, uint256 heldNew) =
+            PositionValue.partsAt(new_.liquidity, new_.tickLower, new_.tickUpper, tick, bonusIsToken0);
+        uint256 counted = Math.min(valueNew, Math.mulDiv(heldNew, HELD_MULTIPLIER_BPS, BPS));
+
+        if (counted >= valueOld) return amount;
+        return Math.mulDiv(amount, counted, valueOld);
     }
 }

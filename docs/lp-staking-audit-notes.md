@@ -1282,7 +1282,7 @@ pool's history like every window setter). The spot check above stays on the vaul
 moves the bonus by its share of the window: a -5 % price for 5 minutes raises it by about 0.4 % at
 1800 s against about 2.5 % at 300 s (measured: +42 and +251 bps,
 `test_ValuationWindow_AHeldPriceMovesTheBonusByItsShareOfTheWindow`). There is no cap.
-`BonusEscrow._scaled` stays on the vault's TWAP: it is a ratio of two values at one price. Uncollected fees are
+`BonusEscrow._scaled` uses the same 30 minutes since 2026-12-28 (its own constant, item 18). Uncollected fees are
 not counted (L7). Removed with the signature: `EIP712`, `ECDSA`, the purchase struct and typehash,
 `purchaseSigner` / `setPurchaseSigner`, the spent-id and nonce books, six errors and four
 constructor arguments; the backend holds no purchase-signing key.
@@ -1366,7 +1366,7 @@ math, `test/lp-staking/helpers/positionValue.js`), and the integration suites.
 `Reservation{beneficiary, unlockAt, claimed, forfeited, amount}` in `mapping(uint256 =>
 Reservation)` inside the ERC-7201 namespace `real.lp.storage.BonusEscrow`
 (`0x206c24b6…05456200`, pinned and re-derived by a test) together with `adapter` and
-`totalReserved`. `bonusToken`, `vault` and `bonusIsToken0` are implementation immutables; the
+`totalReserved`. `bonusToken`, `vault`, `bonusIsToken0` and `pool` are implementation immutables; the
 constructor proves the bonus token is one of the vault's pool tokens. Sepolia stack #5's escrow
 (purchase-id keys) is abandoned, not upgraded, so no `reinitializer(2)` and no appended layout
 were needed (the design agent's recommendation; the document's appended layout was the fallback).
@@ -1391,10 +1391,12 @@ notifications (item 15) act only on an active reservation:
   and no transfer. Measured with the real escrow behind its proxy, from the caller with cold slots:
   **20,969 gas** forfeiting a live reservation, **5,647** for a position with no reservation —
   against the vault's fixed `BONUS_HOOK_GAS` of 100,000 (lane 1 sized it on a mock at 29,952).
-- `onRebalance` MOVES it to the new `tokenId` and SCALES it: both snapshots valued with the same
-  `PositionValue.valueAt` at the vault's `previewTwap()` tick (deviation flag not consulted — one
-  price for both), `newAmount = amount` when the value did not fall, else `amount × valueNew /
-  valueOld` (zero when the old position is worth nothing); never an increase (I2). The record is
+- `onRebalance` MOVES it to the new `tokenId` and SCALES it: `newAmount = amount × min(1,
+  min(valueNew, 2.5 × heldNew) / valueOld)`, rounded down (zero when the old position is worth
+  nothing); never an increase (I2). `heldNew` is the $ASSET inside the new position
+  (`PositionValue.partsAt`); all three are taken at ONE price, the pool's mean tick over
+  `VALUATION_WINDOW` = 1800 s, read from the pool and not from the vault. The constructor proves the
+  pool can serve the window forever (`OracleHistory.requireServes`). The record is
   written under the new id (`forfeited` when zero) and deleted under the old one, which the vault
   burns in the same transaction; `BonusMoved(old, new, beneficiary, amount, newAmount)`.
 - An INACTIVE reservation returns at once and reads no oracle: after the cliff nothing the vault
@@ -1402,16 +1404,29 @@ notifications (item 15) act only on an active reservation:
   id), and an ordinary staker's rebalance never depends on `observe` (L2 applies only to a position
   carrying an active bonus; its `unstake` stays open).
 
+**The $ASSET part (28 Dec 2026).** Until then only the value counted: a holder could re-range to a
+USDC-only range, carry no $ASSET price risk, and keep about 99 % of the bonus (confirmed on a C-Chain
+fork with position #93203). Now the new position counts with 2.5 times its $ASSET, so 40 % or more
+keeps everything and none keeps nothing. Only the NEW side is measured by its $ASSET: the old mix is
+the market's doing, and measuring it would punish a holder who re-centres after a price move. Known
+limits: (a) the rule looks at the moment of the rebalance, and the price can leave any range later;
+(b) whoever moves the 30-minute mean can place a USDC-only range under the real price. Measured on
+the fork at the depth of 28 Dec 2026: 142,334 $ASSET sold to −87 % for 270 s and bought back moves the
+mean by about 3,000 ticks, costs about $120 in fees while nobody else buys the cheap $ASSET, and
+leaves the range 24 % under the price; (c) right after a sharp fall the mean lags, and re-centring at
+once keeps less (−20 %: 88 %, −30 %: 64 %) while 30 minutes later it keeps all of it: a site should
+say so.
+
 **The P3 vector, measured** (B.3 §3, through the real vault on real liquidity math,
 `test_P3_TheDocumentsTwoRebalanceWithdrawalScalesTheBonus`): $10,000 at $0.25 on 0.2000–0.3125,
-bonus 10 %; a no-swap rebalance to 0.1368–0.25075 refunds ≈19,885 ASSET and leaves the bonus at
-**50.2773 %**; a second one to 0.24925–0.4569 refunds ≈4,997.5 USDC and leaves it at
-**0.2895 %** — exactly the share of value still staked.
+bonus 10 %; a no-swap rebalance to 0.1368–0.25075 refunds ≈19,885 ASSET and leaves half the value,
+almost all of it USDC: the bonus falls to about **0.7 %** (50.28 % by the value rule); a second one
+to 0.24925–0.4569 refunds ≈4,997.5 USDC and leaves it **under 0.01 %**.
 
 **No pause, no guardian, no admin function that touches a reservation (Q5).** A reservation changes
 only by rule: `reserve`, the two notifications, `claim`.
 
-**Invariants** I1–I7 of B.3 §5.6 plus I8 hold in `test/forge/invariant/BonusEscrowInvariants.t.sol`
+**Invariants** I1–I7 of B.3 §5.6 plus I8 and I9 (no $ASSET in the new position, no bonus) hold in `test/forge/invariant/BonusEscrowInvariants.t.sol`
 (512 runs × depth 50 under the ci profile).
 
 **Libraries and licence.** `TickMath` (only `getSqrtRatioAtTick`) and `LiquidityAmounts` (only

@@ -571,7 +571,7 @@
               "contract": "RewardsDistributor",
               "label": "signer",
               "type": "t_address",
-              "src": "contracts\\lp-staking\\RewardsDistributor.sol:144",
+              "src": "contracts\\lp-staking\\RewardsDistributor.sol:145",
               "offset": 0,
               "slot": "0"
             },
@@ -2072,7 +2072,7 @@
               "contract": "WeightedStakingPoolV3",
               "label": "globalLastUpdateTime",
               "type": "t_uint256",
-              "src": "contracts\\staking-v3\\WeightedStakingPoolV3.sol:170",
+              "src": "contracts\\staking-v3\\WeightedStakingPoolV3.sol:171",
               "offset": 0,
               "slot": "10"
             },
@@ -2266,7 +2266,7 @@
             "label": "bool",
             "numberOfBytes": "1"
           },
-          "t_contract(IERC20)2116": {
+          "t_contract(IERC20)690": {
             "label": "contract IERC20",
             "numberOfBytes": "20"
           },
@@ -2274,7 +2274,7 @@
             "label": "mapping(address => uint256[])",
             "numberOfBytes": "32"
           },
-          "t_mapping(t_address,t_struct(UserReservation)15029_storage)": {
+          "t_mapping(t_address,t_struct(UserReservation)4361_storage)": {
             "label": "mapping(address => struct V3BonusVault.UserReservation)",
             "numberOfBytes": "32"
           },
@@ -2282,11 +2282,11 @@
             "label": "mapping(uint256 => bool)",
             "numberOfBytes": "32"
           },
-          "t_mapping(t_uint256,t_struct(LpReservation)15043_storage)": {
+          "t_mapping(t_uint256,t_struct(LpReservation)4375_storage)": {
             "label": "mapping(uint256 => struct V3BonusVault.LpReservation)",
             "numberOfBytes": "32"
           },
-          "t_struct(InitializableStorage)1651_storage": {
+          "t_struct(InitializableStorage)500_storage": {
             "label": "struct Initializable.InitializableStorage",
             "members": [
               {
@@ -2304,7 +2304,7 @@
             ],
             "numberOfBytes": "32"
           },
-          "t_struct(LpReservation)15043_storage": {
+          "t_struct(LpReservation)4375_storage": {
             "label": "struct V3BonusVault.LpReservation",
             "members": [
               {
@@ -2370,7 +2370,7 @@
             ],
             "numberOfBytes": "32"
           },
-          "t_struct(UserReservation)15029_storage": {
+          "t_struct(UserReservation)4361_storage": {
             "label": "struct V3BonusVault.UserReservation",
             "members": [
               {
@@ -2388,12 +2388,12 @@
             ],
             "numberOfBytes": "64"
           },
-          "t_struct(V3BonusVaultStorage)15084_storage": {
+          "t_struct(V3BonusVaultStorage)4416_storage": {
             "label": "struct V3BonusVault.V3BonusVaultStorage",
             "members": [
               {
                 "label": "bonusToken",
-                "type": "t_contract(IERC20)2116",
+                "type": "t_contract(IERC20)690",
                 "offset": 0,
                 "slot": "0"
               },
@@ -2429,13 +2429,13 @@
               },
               {
                 "label": "reservations",
-                "type": "t_mapping(t_address,t_struct(UserReservation)15029_storage)",
+                "type": "t_mapping(t_address,t_struct(UserReservation)4361_storage)",
                 "offset": 0,
                 "slot": "5"
               },
               {
                 "label": "lpReservations",
-                "type": "t_mapping(t_uint256,t_struct(LpReservation)15043_storage)",
+                "type": "t_mapping(t_uint256,t_struct(LpReservation)4375_storage)",
                 "offset": 0,
                 "slot": "6"
               },
@@ -2484,7 +2484,7 @@
             {
               "contract": "V3BonusVault",
               "label": "bonusToken",
-              "type": "t_contract(IERC20)2116",
+              "type": "t_contract(IERC20)690",
               "src": "contracts\\staking-v3\\V3BonusVault.sol:158",
               "offset": 0,
               "slot": "0"
@@ -2532,7 +2532,7 @@
             {
               "contract": "V3BonusVault",
               "label": "reservations",
-              "type": "t_mapping(t_address,t_struct(UserReservation)15029_storage)",
+              "type": "t_mapping(t_address,t_struct(UserReservation)4361_storage)",
               "src": "contracts\\staking-v3\\V3BonusVault.sol:161",
               "offset": 0,
               "slot": "5"
@@ -2540,7 +2540,7 @@
             {
               "contract": "V3BonusVault",
               "label": "lpReservations",
-              "type": "t_mapping(t_uint256,t_struct(LpReservation)15043_storage)",
+              "type": "t_mapping(t_uint256,t_struct(LpReservation)4375_storage)",
               "src": "contracts\\staking-v3\\V3BonusVault.sol:162",
               "offset": 0,
               "slot": "6"
@@ -2573,7 +2573,7 @@
               "contract": "V3BonusVault",
               "label": "lpSettled",
               "type": "t_mapping(t_uint256,t_bool)",
-              "src": "contracts\\staking-v3\\V3BonusVault.sol:175",
+              "src": "contracts\\staking-v3\\V3BonusVault.sol:176",
               "offset": 0,
               "slot": "10"
             }
@@ -3194,6 +3194,203 @@
               "src": "contracts\\staking-v3\\TransitionReceiver.sol:103",
               "offset": 20,
               "slot": "0"
+            }
+          ],
+          "erc7201:openzeppelin.storage.Ownable2Step": [
+            {
+              "contract": "Ownable2StepUpgradeable",
+              "label": "_pendingOwner",
+              "type": "t_address",
+              "src": "@openzeppelin\\contracts-upgradeable\\access\\Ownable2StepUpgradeable.sol:29",
+              "offset": 0,
+              "slot": "0"
+            }
+          ],
+          "erc7201:openzeppelin.storage.Ownable": [
+            {
+              "contract": "OwnableUpgradeable",
+              "label": "_owner",
+              "type": "t_address",
+              "src": "@openzeppelin\\contracts-upgradeable\\access\\OwnableUpgradeable.sol:24",
+              "offset": 0,
+              "slot": "0"
+            }
+          ],
+          "erc7201:openzeppelin.storage.Initializable": [
+            {
+              "contract": "Initializable",
+              "label": "_initialized",
+              "type": "t_uint64",
+              "src": "@openzeppelin\\contracts\\proxy\\utils\\Initializable.sol:69",
+              "offset": 0,
+              "slot": "0"
+            },
+            {
+              "contract": "Initializable",
+              "label": "_initializing",
+              "type": "t_bool",
+              "src": "@openzeppelin\\contracts\\proxy\\utils\\Initializable.sol:73",
+              "offset": 8,
+              "slot": "0"
+            }
+          ]
+        }
+      }
+    },
+    "cc68ccc27ac9b428ad1400fb573749f3e261572019ba692ba5646c74162ca6c2": {
+      "address": "0x2E843054c400aC4d5f7Ee5C1FB20DB3b3b85172a",
+      "layout": {
+        "solcVersion": "0.8.38",
+        "storage": [],
+        "types": {
+          "t_address": {
+            "label": "address",
+            "numberOfBytes": "20"
+          },
+          "t_bool": {
+            "label": "bool",
+            "numberOfBytes": "1"
+          },
+          "t_mapping(t_uint256,t_struct(Reservation)3368_storage)": {
+            "label": "mapping(uint256 => struct BonusEscrow.Reservation)",
+            "numberOfBytes": "32"
+          },
+          "t_struct(BonusEscrowStorage)3382_storage": {
+            "label": "struct BonusEscrow.BonusEscrowStorage",
+            "members": [
+              {
+                "label": "adapter",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "totalReserved",
+                "type": "t_uint256",
+                "offset": 0,
+                "slot": "1"
+              },
+              {
+                "label": "reservations",
+                "type": "t_mapping(t_uint256,t_struct(Reservation)3368_storage)",
+                "offset": 0,
+                "slot": "2"
+              }
+            ],
+            "numberOfBytes": "96"
+          },
+          "t_struct(InitializableStorage)500_storage": {
+            "label": "struct Initializable.InitializableStorage",
+            "members": [
+              {
+                "label": "_initialized",
+                "type": "t_uint64",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "_initializing",
+                "type": "t_bool",
+                "offset": 8,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(Ownable2StepStorage)14_storage": {
+            "label": "struct Ownable2StepUpgradeable.Ownable2StepStorage",
+            "members": [
+              {
+                "label": "_pendingOwner",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(OwnableStorage)74_storage": {
+            "label": "struct OwnableUpgradeable.OwnableStorage",
+            "members": [
+              {
+                "label": "_owner",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(Reservation)3368_storage": {
+            "label": "struct BonusEscrow.Reservation",
+            "members": [
+              {
+                "label": "beneficiary",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "unlockAt",
+                "type": "t_uint64",
+                "offset": 20,
+                "slot": "0"
+              },
+              {
+                "label": "claimed",
+                "type": "t_bool",
+                "offset": 28,
+                "slot": "0"
+              },
+              {
+                "label": "forfeited",
+                "type": "t_bool",
+                "offset": 29,
+                "slot": "0"
+              },
+              {
+                "label": "amount",
+                "type": "t_uint256",
+                "offset": 0,
+                "slot": "1"
+              }
+            ],
+            "numberOfBytes": "64"
+          },
+          "t_uint256": {
+            "label": "uint256",
+            "numberOfBytes": "32"
+          },
+          "t_uint64": {
+            "label": "uint64",
+            "numberOfBytes": "8"
+          }
+        },
+        "namespaces": {
+          "erc7201:real.lp.storage.BonusEscrow": [
+            {
+              "contract": "BonusEscrow",
+              "label": "adapter",
+              "type": "t_address",
+              "src": "contracts\\lp-staking\\BonusEscrow.sol:227",
+              "offset": 0,
+              "slot": "0"
+            },
+            {
+              "contract": "BonusEscrow",
+              "label": "totalReserved",
+              "type": "t_uint256",
+              "src": "contracts\\lp-staking\\BonusEscrow.sol:228",
+              "offset": 0,
+              "slot": "1"
+            },
+            {
+              "contract": "BonusEscrow",
+              "label": "reservations",
+              "type": "t_mapping(t_uint256,t_struct(Reservation)3368_storage)",
+              "src": "contracts\\lp-staking\\BonusEscrow.sol:228",
+              "offset": 0,
+              "slot": "2"
             }
           ],
           "erc7201:openzeppelin.storage.Ownable2Step": [
