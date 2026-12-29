@@ -780,8 +780,80 @@ contract BonusEscrowBranchesTest is ApeBondHarness {
         assertEq(atLong, atDefault, "nor does an hour");
     }
 
-    /// @dev Any range, any two prices: either it is refused, with the share and the price that failed,
-    ///      or both shares are at least 40 % and the amount is the smaller value result (I9).
+    // ──────────────────────── The mean trails: wait, do not cut ─
+
+    /// @dev The price has risen by 8 % and the mean trails it: at the mean the same move would leave
+    ///      1.26 % of the bonus less than at the current price. It is refused with both ticks, nothing
+    ///      changes, and once the mean is there the same move goes through at the current price's result.
+    function test_OnRebalance_AMeanThatTakesOverOnePercentMoreIsRefusedAndNothingIsLost() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        poolMock.setTicks(_tk(800), 0);
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_200, 3_000, OLD_LIQUIDITY / 3);
+        uint256 atCurrent = _byValue(newer, _tk(800));
+        assertGt(atCurrent - _byValue(newer, 0), BONUS / 100, "over 1 % of the bonus apart");
+        _assertNotSettled(newer, _tk(800), 0);
+
+        poolMock.setTicks(_tk(800), _tk(800));
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), newer);
+        (, uint256 amount,,,) = book.reservationOf(ID2);
+        assertEq(amount, atCurrent, "the wait cost nothing");
+    }
+
+    /// @dev The edge, to the wei: a difference of exactly 1 % of the bonus passes with the smaller
+    ///      result, one wei more is refused.
+    function test_OnRebalance_TheEdgeOfThePriceDifference() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        poolMock.setTicks(_tk(800), 0);
+        IBonusEscrowHooks.Snapshot memory exact = _at(-1_200, 3_000, 527772544376509042070420);
+        IBonusEscrowHooks.Snapshot memory over = _at(-1_200, 3_000, 527772544376509042831737);
+        uint256 atMean = _byValue(exact, 0);
+        assertEq(_byValue(exact, _tk(800)) - atMean, BONUS / 100, "exactly 1 %");
+        assertEq(_byValue(over, _tk(800)) - _byValue(over, 0), BONUS / 100 + 1, "one wei more");
+        _assertNotSettled(over, _tk(800), 0);
+
+        (, uint256 previewed) = book.previewRebalance(ID1, _old(), exact);
+        assertEq(previewed, atMean, "previewed at the smaller result");
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), exact);
+        (, uint256 amount,,,) = book.reservationOf(ID2);
+        assertEq(amount, atMean, "and moved with it");
+    }
+
+    /// @dev Less than 1 % apart: no wait, the smaller result, here the mean's.
+    function test_OnRebalance_AMeanThatTakesUnderOnePercentMoreCutsToTheSmallerResult() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        poolMock.setTicks(_tk(400), 0);
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_200, 3_000, OLD_LIQUIDITY / 3);
+        uint256 atMean = _byValue(newer, 0);
+        uint256 atCurrent = _byValue(newer, _tk(400));
+        assertLt(atMean, atCurrent, "lower at the mean");
+        assertLt(atCurrent - atMean, BONUS / 100, "by less than 1 %");
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), newer);
+        (, uint256 amount,,,) = book.reservationOf(ID2);
+        assertEq(amount, atMean, "the smaller of the two");
+    }
+
+    /// @dev The other way round the current price gives the lower result. Waiting is not the answer
+    ///      there, so the same 1.26 % is no refusal: the bonus follows the current price.
+    function test_OnRebalance_ALowerResultAtTheCurrentPriceNeverWaits() public {
+        _reserve(ID1, alice, BONUS, UNLOCK);
+        poolMock.setTicks(0, _tk(800));
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_200, 3_000, OLD_LIQUIDITY / 3);
+        uint256 atCurrent = _byValue(newer, 0);
+        assertGt(_byValue(newer, _tk(800)) - atCurrent, BONUS / 100, "over 1 % apart, the current price lower");
+        (, uint256 previewed) = book.previewRebalance(ID1, _old(), newer);
+        assertEq(previewed, atCurrent, "previewed");
+        vm.prank(address(vault));
+        book.onRebalance(ID1, ID2, _old(), newer);
+        (, uint256 amount,,,) = book.reservationOf(ID2);
+        assertEq(amount, atCurrent, "the smaller of the two");
+    }
+
+    /// @dev Any range, any two prices: either it is refused, with the share and the price that failed or
+    ///      because the mean alone would take over 1 % more, or both shares are at least 40 % and the
+    ///      amount is the smaller value result (I9).
     function testFuzz_OnRebalance_RefusedOrAtLeastFortyPercentAtBothPrices(
         int256 meanSeed,
         int256 spotSeed,
@@ -803,10 +875,13 @@ contract BonusEscrowBranchesTest is ApeBondHarness {
 
         if (atSpot < 4_000) return _assertRefused(newer, atSpot, false);
         if (atMean < 4_000) return _assertRefused(newer, atMean, true);
+        uint256 leftAtSpot = _byValue(newer, spot);
+        uint256 leftAtMean = _byValue(newer, mean);
+        if (leftAtSpot > leftAtMean + BONUS / 100) return _assertNotSettled(newer, spot, mean);
         vm.prank(address(vault));
         book.onRebalance(ID1, ID2, _old(), newer);
         (, uint256 amount,,,) = book.reservationOf(ID2);
-        assertEq(amount, Math.min(_byValue(newer, spot), _byValue(newer, mean)), "the smaller value result, to the wei");
+        assertEq(amount, Math.min(leftAtSpot, leftAtMean), "the smaller value result, to the wei");
     }
 
     // ──────────────────────── previewRebalance ─────────────────
@@ -1284,6 +1359,22 @@ contract BonusEscrowBranchesTest is ApeBondHarness {
         vm.prank(address(vault));
         vm.expectRevert(reason);
         book.onRebalance(ID1, ID2, older, newer);
+    }
+
+    /// @dev The move and its preview are both refused with these two ticks, and the book stays whole.
+    function _assertNotSettled(IBonusEscrowHooks.Snapshot memory newer, int24 currentTick, int24 meanTick) private {
+        bytes memory reason = abi.encodeWithSelector(BonusEscrow.PriceNotSettled.selector, currentTick, meanTick);
+        vm.expectRevert(reason);
+        book.previewRebalance(ID1, _old(), newer);
+        vm.prank(address(vault));
+        vm.expectRevert(reason);
+        book.onRebalance(ID1, ID2, _old(), newer);
+
+        (address who, uint256 amount,,, bool forfeited) = book.reservationOf(ID1);
+        assertEq(who, alice, "still under its old id");
+        assertEq(amount, BONUS, "whole");
+        assertFalse(forfeited, "live");
+        assertEq(book.totalReserved(), BONUS, "still owed");
     }
 
     /// @dev A position on the range worth the old one, to a few wei above.

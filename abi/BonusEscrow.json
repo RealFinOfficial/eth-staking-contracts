@@ -251,6 +251,22 @@
     "type": "error"
   },
   {
+    "inputs": [
+      {
+        "internalType": "int24",
+        "name": "currentTick",
+        "type": "int24"
+      },
+      {
+        "internalType": "int24",
+        "name": "meanTick",
+        "type": "int24"
+      }
+    ],
+    "name": "PriceNotSettled",
+    "type": "error"
+  },
+  {
     "inputs": [],
     "name": "ReentrancyGuardReentrantCall",
     "type": "error"

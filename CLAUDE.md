@@ -128,7 +128,9 @@ An un-flagged run is byte-for-byte the stack above, with `bonusEscrow = 0`:
   moves it to the new `tokenId` only when at least 40 % (`MIN_SHARE_BPS`) of the new position's value
   is $ASSET, at the pool's current tick and at its 30-minute mean, else the rebalance reverts
   `BonusTokenShareTooLow(shareBps, minShareBps, atMeanPrice)` and nothing is lost; the bonus is scaled
-  by `min(1, valueNew / valueOld)` at the same two ticks (`previewRebalance` shows it beforehand); after
+  by `min(1, valueNew / valueOld)` at the same two ticks, the smaller result, and when the mean's result
+  is lower than the current tick's by more than 1 % of the bonus the rebalance reverts
+  `PriceNotSettled(currentTick, meanTick)` instead (`previewRebalance` shows it beforehand); after
   the cliff both hooks return at once and nothing can touch the bonus (a post-cliff rebalance
   leaves it under the OLD id). `recoverSurplus(to)` moves `balance − totalReserved` and
   `recoverSurplus(to, amount)` moves a named amount of it, reverting

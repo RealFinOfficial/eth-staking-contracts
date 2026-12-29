@@ -179,6 +179,40 @@ contract BonusEscrowHooksTest is ApeBondHarness {
         assertGt(after_, 0, "with the mean there, it goes through");
     }
 
+    /// @dev Right after a rise the mean alone would take over 1 % more of the bonus from a move that
+    ///      returns tokens: the whole rebalance reverts, the position and the bonus stay as they were,
+    ///      the exit stays open, and once the mean has caught up the same call goes through.
+    function test_Rebalance_RightAfterARiseWaitsForTheMeanAndNothingIsLost() public {
+        uint256 id0 = _buyDocumentPosition(alice);
+        (, uint256 bonus0,,,) = mathEscrow.reservationOf(id0);
+        int24 risen = _tk(PRICE_TICK + 800);
+        mathPool.setTicks(risen, _tk(PRICE_TICK));
+        mathPool.setSqrtPriceX96(TickMath.getSqrtRatioAtTick(risen));
+        (int24 lower, int24 upper) = _band(PRICE_TICK - 1_000, PRICE_TICK + 5_000);
+
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(BonusEscrow.PriceNotSettled.selector, risen, _tk(PRICE_TICK)));
+        mathVault.rebalance(id0, lower, upper, _noSwap(), FAR_DEADLINE);
+        (, uint256 same,,, bool forfeited) = mathEscrow.reservationOf(id0);
+        assertEq(same, bonus0, "the bonus is untouched");
+        assertFalse(forfeited, "and live");
+        assertEq(mathEscrow.totalReserved(), bonus0, "and still owed");
+        assertEq(mathVault.stakerOf(id0), alice, "the position too");
+
+        uint256 snapshot = vm.snapshotState();
+        vm.prank(alice);
+        mathVault.unstake(id0);
+        assertEq(mathNpm.ownerOf(id0), alice, "the exit never waits");
+        vm.revertToState(snapshot);
+
+        mathPool.setTicks(risen, risen);
+        uint256 value0 = _mathValue(id0);
+        vm.prank(alice);
+        uint256 id1 = mathVault.rebalance(id0, lower, upper, _noSwap(), FAR_DEADLINE);
+        uint256 bonus1 = _assertMoved(id0, id1);
+        assertApproxEqRel(bonus1, bonus0 * _mathValue(id1) / value0, 1e12, "only the value that left counts");
+    }
+
     /// @dev Re-ranging into the same range with the same tokens keeps the value to rounding, and
     ///      the bonus with it (math rung: the round trip loses at most a few wei of liquidity).
     function test_Rebalance_KeepingTheValueKeepsTheAmount_MathRung() public {

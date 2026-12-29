@@ -1396,8 +1396,10 @@ notifications (item 15) act only on an active reservation:
   must be $ASSET at both, else `BonusTokenShareTooLow(shareBps, minShareBps, atMeanPrice)` reverts the
   whole rebalance. THE VALUE: `newAmount = amount × min(1, valueNew / valueOld)`, the smaller result of
   the two, rounded down (zero when the old position is worth nothing); never an increase (I2). Both
-  come from `PositionValue.moveAt`. The constructor proves the pool can serve the window forever
-  (`OracleHistory.requireServes`). The record is
+  come from `PositionValue.moveAt`. THE REFUSAL: when the result at the mean is lower than the result at
+  the current tick by more than 1 % of the bonus, `PriceNotSettled(currentTick, meanTick)` reverts the
+  whole rebalance; a lower result at the current tick never does. The constructor proves the pool can
+  serve the window forever (`OracleHistory.requireServes`). The record is
   written under the new id (`forfeited` when zero) and deleted under the old one, which the vault
   burns in the same transaction; `BonusMoved(old, new, beneficiary, amount, newAmount)`.
 - An INACTIVE reservation returns at once and reads no oracle: after the cliff nothing the vault
@@ -1418,6 +1420,11 @@ down to −50 % kept 99.3 % of the bonus. So every single move has to leave $ASS
   at the mean, exactly like a range around a pushed price; only time tells them apart, and a cut would
   be final. The wait is at most 30 minutes (measured: 0 for the campaign band down to −9 %, 8 minutes at
   −20 %, 26 minutes for ±4 % after −5 %). `unstake` never waits.
+- WHY THE VALUE WAITS TOO (29 Dec 2026): after a sharp move the mean alone would cut a full re-centre
+  (measured without the refusal: 97.0 % kept 6 minutes after +30 %, 92.5 % after +50 %). More than 1 % is
+  refused; 35 minutes after the move the same re-centre keeps 100 % and 99.8 %. After a fall of 20 % the
+  campaign band passes after 22 minutes with 99.2 %, where the share rule alone let it pass after 8 with
+  97.7 %. Tokens that really go back to the wallet cut the bonus as before.
 - LIMITS: the market can turn a range into USDC after a rise; whoever holds the price far down for
   minutes across blocks can move the mean (about 186,000 $ASSET at the depth of 28 Dec 2026, at the risk
   of others buying it), and the same at a purchase through the adapter.

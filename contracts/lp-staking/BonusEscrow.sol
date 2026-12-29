@@ -58,7 +58,8 @@ interface IBonusEscrowVault {
  *           Otherwise the rebalance is refused ({BonusTokenShareTooLow}) and nothing changes.
  *        2. THE VALUE. The bonus is scaled by `min(1, valueNew / valueOld)` at the same two prices,
  *           the smaller result: tokens returned to the staker reduce it in proportion. It never
- *           increases.
+ *           increases. When the mean's result is lower than the current one by more than 1 % of the
+ *           bonus, the rebalance is refused ({PriceNotSettled}) and nothing changes.
  *
  *      WHAT THE SHARE GUARDS. The bonus is paid for carrying the $ASSET price risk through the cliff.
  *      USDC under the price carries none, not even right under it: its holder keeps moving it down
@@ -167,6 +168,11 @@ contract BonusEscrow is
     ///      price, so another range is needed. True: the range is fine now but not yet at the pool's
     ///      mean, so the price has just fallen; the same call passes once the mean has caught up.
     error BonusTokenShareTooLow(uint256 shareBps, uint256 minShareBps, bool atMeanPrice);
+
+    /// @dev At the pool's mean tick the value alone would leave over 1 % of the bonus less than at the
+    ///      current tick: the price has moved and the mean still trails it. The rebalance is refused and
+    ///      not cut; the same call passes once the mean has caught up.
+    error PriceNotSettled(int24 currentTick, int24 meanTick);
 
     /// @dev `renounceOwnership` is disabled: it would freeze the upgrade path forever.
     error RenounceDisabled();
@@ -384,9 +390,9 @@ contract BonusEscrow is
      * @return newAmount The bonus after the move; zero means it would be forfeited for good.
      * @dev For a site to show before the wallet signs. A rebalance does not touch a reservation
      *      that is not active, so both figures are then the recorded amount and no oracle is read.
-     *      Reverts with {BonusTokenShareTooLow} when the rebalance would, so a site can tell the
-     *      holder before the wallet signs: pick another range, or wait. An estimate: {onRebalance}
-     *      reads the current tick after the rebalance's own swap.
+     *      Reverts with {BonusTokenShareTooLow} or {PriceNotSettled} when the rebalance would, so a
+     *      site can tell the holder before the wallet signs: pick another range, or wait. An
+     *      estimate: {onRebalance} reads the current tick after the rebalance's own swap.
      */
     function previewRebalance(uint256 tokenId, Snapshot calldata old_, Snapshot calldata new_)
         external
@@ -457,7 +463,8 @@ contract BonusEscrow is
      * @dev Vault only, called with no `try` (the rebalance fails closed). An inactive reservation
      *      returns at once and reads NO oracle. For an active one the new position must hold enough of
      *      the bonus token ({BonusTokenShareTooLow} otherwise, and the whole rebalance reverts), and
-     *      the bonus is scaled by the value that stayed. See {_scaled}.
+     *      the bonus is scaled by the value that stayed ({PriceNotSettled} when only the trailing mean
+     *      would cut it by more than 1 %, and the whole rebalance reverts). See {_scaled}.
      *      The record moves to `newTokenId` (forfeited when the scaled amount is zero) and is
      *      deleted under `oldTokenId`, an NFT the vault burns in this same transaction.
      */
@@ -607,11 +614,16 @@ contract BonusEscrow is
      *      {VALUATION_WINDOW}; the smaller amount. The current price is checked first, so the error
      *      says "another range" before it says "wait". The OLD position counts with its value only:
      *      its mix is the market's doing and not the holder's.
+     *      When the mean's result is lower than the current one by more than 1 % of `amount`, the move
+     *      is refused ({PriceNotSettled}). A lower result at the current tick is never refused for that.
      */
     function _scaled(uint256 amount, Snapshot calldata old_, Snapshot calldata new_) private view returns (uint256) {
         (, int24 currentTick,,,,,) = pool.slot0();
+        int24 meanTick = OracleHistory.meanTick(pool, VALUATION_WINDOW);
         uint256 atCurrent = _movedAt(amount, old_, new_, currentTick, false);
-        uint256 atMean = _movedAt(amount, old_, new_, OracleHistory.meanTick(pool, VALUATION_WINDOW), true);
+        uint256 atMean = _movedAt(amount, old_, new_, meanTick, true);
+        // The mean trails a move, and it alone would take more than 1 % of the bonus: wait, do not cut.
+        if (atMean < atCurrent && atCurrent - atMean > amount / 100) revert PriceNotSettled(currentTick, meanTick);
         return Math.min(atCurrent, atMean);
     }
 
