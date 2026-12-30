@@ -90,9 +90,15 @@ test("a run exactly at every pinned floor passes", () => {
 });
 
 test("coverage above the floor passes, and the wrong LF/LH summary lines are ignored", () => {
-  // One more line covered than the floor demands, on the file with the widest gap.
+  // One more line covered than the floor demands, on the file with the widest gap. The numbers are
+  // read from the pins: written out by hand they stayed at 49 branches (2026-11-09) while the vault
+  // was re-pinned to 45 and then 48, and the gate rightly answered "a moved denominator".
+  const vault = PER_FILE_FLOORS["contracts/lp-staking/LPStakingVault.sol"];
   const lcov = buildLcov({
-    "contracts/lp-staking/LPStakingVault.sol": {lines: [259, 262], branches: [49, 49]},
+    "contracts/lp-staking/LPStakingVault.sol": {
+      lines: [vault.lines.minHit + 1, vault.lines.found],
+      branches: [vault.branches.minHit, vault.branches.found],
+    },
   });
   assert.equal(runChecker(lcov).code, 0);
 });
