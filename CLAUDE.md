@@ -127,7 +127,12 @@ An un-flagged run is byte-for-byte the stack above, with `bonusEscrow = 0`:
   active reservation (exists, not claimed, not forfeited, before `unlockAt`), and `onRebalance`
   moves it to the new `tokenId` only when at least 40 % (`MIN_SHARE_BPS`) of the new position's value
   is $ASSET, at the pool's current tick and at its 30-minute mean, else the rebalance reverts
-  `BonusTokenShareTooLow(shareBps, minShareBps, atMeanPrice)` and nothing is lost; the bonus is scaled
+  `BonusTokenShareTooLow(shareBps, minShareBps, atMeanPrice)` and nothing is lost (the current tick is
+  the one the pool stood at BEFORE the trades of the current second, `OracleHistory.meanAndOpeningTick`,
+  never `slot0`, which the rebalance's own swap leg has just moved; and when `slot0` differs from it the
+  new position must also hold SOME $ASSET at `slot0`, else the same error with a share of zero, so a real
+  jump of this second cannot leave a range around the earlier price as USDC under the price; since
+  2026-12-30); the bonus is scaled
   by `min(1, valueNew / valueOld)` at the same two ticks, the smaller result, and when the mean's result
   is lower than the current tick's by more than 1 % of the bonus the rebalance reverts
   `PriceNotSettled(currentTick, meanTick)` instead (`previewRebalance` shows it beforehand); after
@@ -333,7 +338,9 @@ handover (the deployer wires them, nominates the timelock, the timelock batch ac
   reservation), `onUnstake` / `onRebalance` (vault only,
   `BonusEscrow` semantics: move + down-only scaling, forfeit before the unlock, no-op after; the same
   rule on a rebalance since 2026-12-29: `BonusTokenShareTooLow` under 40 % $ASSET in the new position
-  and `PriceNotSettled` when only the trailing mean would cut over 1 %, at the current tick and the
+  and `PriceNotSettled` when only the trailing mean would cut over 1 %, at the current tick (the pool's
+  tick before the trades of the current second, not `slot0`; some $ASSET at `slot0` too when the pool
+  has moved in that second; since 2026-12-30) and the
   30-minute mean of the LP vault's Uniswap pool; `previewLpRebalance(tokenId, old, new)` shows it
   beforehand; a vault whose pool cannot serve the 30 minutes is refused by `setVault`),
   `fund(amount)` (anyone), `claim()` (the caller's unlocked v3 + LP amounts, all or nothing,

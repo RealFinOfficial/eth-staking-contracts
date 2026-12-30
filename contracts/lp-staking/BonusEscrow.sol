@@ -56,6 +56,8 @@ interface IBonusEscrowVault {
  *        1. THE SHARE. At least {MIN_SHARE_BPS} (40 %) of the new position's value must be the bonus
  *           token ($ASSET), at the pool's current price and at its mean over {VALUATION_WINDOW}.
  *           Otherwise the rebalance is refused ({BonusTokenShareTooLow}) and nothing changes.
+ *           "Current" is the price the pool stood at BEFORE the trades of the current second, see
+ *           WHICH CURRENT PRICE below.
  *        2. THE VALUE. The bonus is scaled by `min(1, valueNew / valueOld)` at the same two prices,
  *           the smaller result: tokens returned to the staker reduce it in proportion. It never
  *           increases. When the mean's result is lower than the current one by more than 1 % of the
@@ -65,10 +67,29 @@ interface IBonusEscrowVault {
  *      USDC under the price carries none, not even right under it: its holder keeps moving it down
  *      as the price falls and never buys. So $ASSET has to be in the position at EVERY move. 40 % is
  *      what the adapter itself asks for: no purchase it accepts holds less than 41 %.
- *      WHY TWO PRICES. The current one can be pushed inside a transaction, the mean trails a real
+ *      WHY TWO PRICES. The current one can be pushed and held over a block, the mean trails a real
  *      move. Right after a fall a range around the price may therefore have to wait, at most
  *      {VALUATION_WINDOW}; it is refused and not cut, because a cut would be final. `unstake` never
  *      waits.
+ *      WHICH CURRENT PRICE (2026-12-30). The pool's tick before the trades of the current second
+ *      ({OracleHistory-meanAndOpeningTick}), NOT `slot0`. The rebalance's own swap leg has just
+ *      moved `slot0`, by hundreds of ticks when the position is large against the pool, and a rule
+ *      that read it took that footprint for a move of the market: a re-centre was refused in a calm
+ *      market, however long the holder waited. What a position holds at a price follows from its
+ *      range and its liquidity alone, never from the price it was minted at, so judging the new
+ *      position at the price the transaction started from is judging what it holds once the pool is
+ *      back there. Nothing inside the transaction, and nothing else in the same second, moves either
+ *      of the two prices; a pushed price counts only once it was left standing in the pool at the end
+ *      of an earlier second.
+ *      AND THE PRICE NOW (audit of 2026-12-30). The price of a second ago is blind to what the MARKET
+ *      did in this second: after a real jump up, a thin range around the price before it held its
+ *      share there and at the mean, and was USDC only under the price that now stands, with the whole
+ *      bonus and no capital. So when `slot0` has moved away from the tick before this second's trades,
+ *      the new position must hold SOME of the bonus token at `slot0` as well, or the rebalance is
+ *      refused with the same error ({BonusTokenShareTooLow}, a share of zero, at the current price).
+ *      Some, and not 40 %: a swap leg that fits its range leaves `slot0` inside that range, where the
+ *      position holds both tokens, so the rebalance's own swap never meets this; 40 % at `slot0` was
+ *      the refusal that reading the earlier tick removed.
  *    - On a reservation that is NOT active both hooks return at once and read no oracle. That one
  *      rule is D3: after the cliff nothing the vault reports can touch the bonus — a rebalance
  *      after the cliff leaves the reservation under the OLD `tokenId`, and {claim} is called with
@@ -165,13 +186,18 @@ contract BonusEscrow is
 
     /// @dev The new position would hold `shareBps` of its value in the bonus token, under the
     ///      `minShareBps` a position with an active bonus needs. `atMeanPrice` false: at the current
-    ///      price, so another range is needed. True: the range is fine now but not yet at the pool's
-    ///      mean, so the price has just fallen; the same call passes once the mean has caught up.
+    ///      price (the pool's, before the trades of the current second), so another range is needed.
+    ///      True: the range is fine now but not yet at the pool's mean, so the price has just fallen;
+    ///      the same call passes once the mean has caught up.
+    ///      Also raised with `shareBps` zero and `atMeanPrice` false when a trade of the current second
+    ///      has moved the pool and the new position holds NONE of the bonus token at the tick the pool
+    ///      stands at now: another range is needed there too.
     error BonusTokenShareTooLow(uint256 shareBps, uint256 minShareBps, bool atMeanPrice);
 
     /// @dev At the pool's mean tick the value alone would leave over 1 % of the bonus less than at the
     ///      current tick: the price has moved and the mean still trails it. The rebalance is refused and
-    ///      not cut; the same call passes once the mean has caught up.
+    ///      not cut; the same call passes once the mean has caught up. `currentTick` is the pool's tick
+    ///      before the trades of the current second, so the rebalance's own swap never raises this.
     error PriceNotSettled(int24 currentTick, int24 meanTick);
 
     /// @dev `renounceOwnership` is disabled: it would freeze the upgrade path forever.
@@ -391,8 +417,10 @@ contract BonusEscrow is
      * @dev For a site to show before the wallet signs. A rebalance does not touch a reservation
      *      that is not active, so both figures are then the recorded amount and no oracle is read.
      *      Reverts with {BonusTokenShareTooLow} or {PriceNotSettled} when the rebalance would, so a
-     *      site can tell the holder before the wallet signs: pick another range, or wait. An
-     *      estimate: {onRebalance} reads the current tick after the rebalance's own swap.
+     *      site can tell the holder before the wallet signs: pick another range, or wait. It reads
+     *      the two prices {onRebalance} reads, and the rebalance's own swap moves neither: given the
+     *      liquidity the mint really produces, the figure is the one the rebalance leaves, unless
+     *      another trade moves the pool in between.
      */
     function previewRebalance(uint256 tokenId, Snapshot calldata old_, Snapshot calldata new_)
         external
@@ -616,11 +644,15 @@ contract BonusEscrow is
      *      its mix is the market's doing and not the holder's.
      *      When the mean's result is lower than the current one by more than 1 % of `amount`, the move
      *      is refused ({PriceNotSettled}). A lower result at the current tick is never refused for that.
+     *      The current tick is the pool's tick BEFORE the trades of the current second, read from the
+     *      pool's oracle beside the mean, and not `slot0`, which the rebalance's own swap has just
+     *      moved (the contract note, WHICH CURRENT PRICE). `slot0` is asked one thing only
+     *      ({_requireHeldNow}), between the two share checks, so "another range" still comes before "wait".
      */
     function _scaled(uint256 amount, Snapshot calldata old_, Snapshot calldata new_) private view returns (uint256) {
-        (, int24 currentTick,,,,,) = pool.slot0();
-        int24 meanTick = OracleHistory.meanTick(pool, VALUATION_WINDOW);
+        (int24 meanTick, int24 currentTick) = OracleHistory.meanAndOpeningTick(pool, VALUATION_WINDOW);
         uint256 atCurrent = _movedAt(amount, old_, new_, currentTick, false);
+        _requireHeldNow(new_, currentTick);
         uint256 atMean = _movedAt(amount, old_, new_, meanTick, true);
         // The mean trails a move, and it alone would take more than 1 % of the bonus: wait, do not cut.
         if (atMean < atCurrent && atCurrent - atMean > amount / 100) revert PriceNotSettled(currentTick, meanTick);
@@ -635,5 +667,19 @@ contract BonusEscrow is
         uint256 shareBps;
         (newAmount, shareBps) = PositionValue.moveAt(amount, old_, new_, tick, bonusIsToken0);
         if (shareBps < MIN_SHARE_BPS) revert BonusTokenShareTooLow(shareBps, MIN_SHARE_BPS, atMeanPrice);
+    }
+
+    /**
+     * @dev The contract note, AND THE PRICE NOW. When the pool's tick has moved in the current second
+     *      (`slot0` is no longer `currentTick`, the tick before this second's trades), the new position
+     *      must hold some of the bonus token at `slot0` too; a position with none of it there is the
+     *      other token only, under the price that stands, whatever it held a second ago. In a second
+     *      nothing has moved the pool the two ticks are one, and the 40 % share has already said more.
+     */
+    function _requireHeldNow(Snapshot calldata new_, int24 currentTick) private view {
+        (, int24 tickNow,,,,,) = pool.slot0();
+        if (tickNow == currentTick) return;
+        (, uint256 held) = PositionValue.partsAt(new_.liquidity, new_.tickLower, new_.tickUpper, tickNow, bonusIsToken0);
+        if (held == 0) revert BonusTokenShareTooLow(0, MIN_SHARE_BPS, false);
     }
 }

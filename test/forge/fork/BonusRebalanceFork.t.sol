@@ -11,12 +11,32 @@ import {IBonusEscrowHooks} from "../../../contracts/lp-staking/interfaces/IBonus
 import {INonfungiblePositionManager} from "../../../contracts/lp-staking/interfaces/INonfungiblePositionManager.sol";
 import {ISwapRouter02} from "../../../contracts/lp-staking/interfaces/ISwapRouter02.sol";
 import {IUniswapV3Pool} from "../../../contracts/lp-staking/interfaces/IUniswapV3Pool.sol";
+import {LiquidityAmounts} from "../../../contracts/lp-staking/libraries/LiquidityAmounts.sol";
 import {OracleHistory} from "../../../contracts/lp-staking/libraries/OracleHistory.sol";
 import {PositionValue} from "../../../contracts/lp-staking/libraries/PositionValue.sol";
 import {SwapParams, TwapGuard} from "../../../contracts/lp-staking/libraries/TwapGuard.sol";
+import {TickMath} from "../../../contracts/lp-staking/libraries/TickMath.sol";
 import {V3BonusVault} from "../../../contracts/staking-v3/V3BonusVault.sol";
+import {OracleReader} from "../utils/OracleReader.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
+/// @dev The position manager lets anyone add liquidity to any position; the repo's interface leaves it out.
+interface IIncreaseLiquidity {
+    struct IncreaseLiquidityParams {
+        uint256 tokenId;
+        uint256 amount0Desired;
+        uint256 amount1Desired;
+        uint256 amount0Min;
+        uint256 amount1Min;
+        uint256 deadline;
+    }
+
+    function increaseLiquidity(IncreaseLiquidityParams calldata params)
+        external
+        payable
+        returns (uint128 liquidity, uint256 amount0, uint256 amount1);
+}
 
 /**
  * @notice The rule on a bonus at a rebalance (40 % $ASSET, the value, the refusal) on the LIVE Avalanche
@@ -26,6 +46,16 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
  *         ApeBond bonus in {BonusEscrow}) and #93168 (the LP loyalty bonus in {V3BonusVault}). Prices are
  *         moved by real swaps in the real pool. USDC is token0 there, so the $ASSET price falls as the
  *         tick rises. The figures are printed (`-vv`). Read-only: a local fork, nothing is sent.
+ *
+ *  WHICH CURRENT PRICE (2026-12-30). The rule reads the pool's tick before the trades of the current
+ *  second and not `slot0`. Three things are shown on the real pool: the oracle reading itself; that a
+ *  rebalance whose own swap leg moves the pool by hundreds of ticks goes through in a calm or settled
+ *  market with the bonus its preview announced (the largest live record, #93047, and both test
+ *  positions made ten times larger); and that a push in the rebalance's own second is not seen at all.
+ *  AND THE PRICE NOW (the audit of the same day). What a second-old price cannot see is a real move
+ *  of the market in that second: after a buy that lifts the price, a thin range around the earlier
+ *  price is USDC only under the price that stands. The new position must hold some $ASSET at `slot0`
+ *  too when the pool has moved in the second, which refuses exactly that.
  *
  *  The endpoint rule is the fork tier's (BaseForge): no endpoint and none configured -> skip; an
  *  endpoint configured but missing -> fail. The tokens are the chain's, so LP_TOKEN_ORDER changes
@@ -45,6 +75,8 @@ contract BonusRebalanceForkTest is Test {
 
     uint256 internal constant ESCROW_ID = 93203;
     uint256 internal constant LP_ID = 93168;
+    /// @dev The largest live ApeBond record: its rebalance into $ASSET only swaps about half of it.
+    uint256 internal constant LARGE_ESCROW_ID = 93047;
     int24 internal constant SPACING = 60;
     /// @dev The campaign band: 6,932 ticks each side of the price.
     int24 internal constant HALF_BAND = 6932;
@@ -67,6 +99,7 @@ contract BonusRebalanceForkTest is Test {
         uint256 usdcBack;
         uint256 assetBack;
         IBonusEscrowHooks.Snapshot position;
+        int24 tickAfter;
     }
 
     /// @dev One re-centre, tried again every minute.
@@ -278,11 +311,216 @@ contract BonusRebalanceForkTest is Test {
         return false;
     }
 
+    // ──────────────────────── Which current price ─────────────
+
+    /// @dev The fact the rule stands on, read from the real pool. In a quiet second the last second of
+    ///      the oracle is the spot tick. In the second of a trade it is the tick BEFORE the first trade,
+    ///      whatever follows in that second, and the mean does not move. One second later it is the
+    ///      price that was left standing.
+    function test_Oracle_TheOpeningTickIsThePriceBeforeTheTradesOfTheSecond() public {
+        OracleReader reader = new OracleReader();
+        _pass(1);
+        int24 before = _tick();
+        (int24 mean, int24 opening) = reader.meanAndOpeningTick(address(POOL), 1800);
+        assertEq(opening, before, "a quiet second: the spot tick");
+        assertEq(mean, OracleHistory.meanTick(POOL, 1800), "the mean is meanTick's");
+
+        _moveBy(1.05e18);
+        int24 afterFirst = _tick();
+        assertLt(afterFirst, before - 400, "$ASSET rose by 5 %: the tick fell");
+        (int24 meanNow, int24 openingNow) = reader.meanAndOpeningTick(address(POOL), 1800);
+        assertEq(openingNow, before, "the second of the trade: the tick before it");
+        assertEq(meanNow, mean, "and the mean has not moved");
+
+        _moveBy(0.8e18);
+        assertGt(_tick(), before + 1_000, "a second trade, the other way");
+        (, openingNow) = reader.meanAndOpeningTick(address(POOL), 1800);
+        assertEq(openingNow, before, "a second trade of the same second changes nothing");
+        console2.log("=== ORACLE | tick before the trades, slot0 after two trades of one second:");
+        console2.log("    ", vm.toString(before), vm.toString(_tick()));
+
+        _pass(1);
+        (, openingNow) = reader.meanAndOpeningTick(address(POOL), 1800);
+        assertEq(openingNow, _tick(), "the next second: the price that was left");
+    }
+
+    /// @dev The case that was refused in a calm market, on the live record it hit: all of #93047 into
+    ///      $ASSET over the price. Its swap leg moves the pool by hundreds of ticks; read at `slot0` the
+    ///      value result stands over 1 % of the bonus above the mean's, which is what {PriceNotSettled}
+    ///      refuses, on every try. Read before the swap the two prices agree, and the rebalance leaves
+    ///      what its preview announced: the bonus less the value the swap cost.
+    function test_OwnSwap_ALargeSwapLegInACalmMarketGoesThrough() public {
+        _upgrade();
+        uint256 id = LARGE_ESCROW_ID;
+        uint256 before = _bonus(id);
+        IBonusEscrowHooks.Snapshot memory old_ = _position(id);
+        int24 tick = _tick();
+        int24 upper = _floor(tick - 900);
+        (uint256 usdcHeld,) = _holdings(old_);
+        SwapParams memory swap = SwapParams(true, usdcHeld * 9_999 / 10_000, 0, 0, 0);
+
+        Try memory t = _attempt(id, upper - 6_000, upper, swap);
+        int24 mean = OracleHistory.meanTick(POOL, 1800);
+        console2.log("=== OWN SWAP, calm market, BonusEscrow #93047 into $ASSET only, bonus (wei):", before);
+        console2.log("    tick before, after its own swap, 30-minute mean:");
+        console2.log("    ", vm.toString(tick), vm.toString(t.tickAfter), vm.toString(mean));
+        assertTrue(t.ok, "the rebalance goes through");
+        assertGt(tick - t.tickAfter, 200, "its own swap moved the pool by over 2 %");
+        assertGt(
+            _byValue(before, old_, t.position, t.tickAfter) - _byValue(before, old_, t.position, mean),
+            before / 100,
+            "read at slot0 the two results stand over 1 % apart: PriceNotSettled, on every try"
+        );
+        assertEq(
+            t.kept,
+            Math.min(_byValue(before, old_, t.position, tick), _byValue(before, old_, t.position, mean)),
+            "the smaller value result at the price before the swap and at the mean, to the wei"
+        );
+        assertEq(_previewed(id, t.position), t.kept, "the preview, asked before the swap, said exactly this");
+        assertGe(t.kept * 100, before * 98, "the swap cost under 2 % of the value");
+        console2.log("    bonus after (wei), kept:", t.kept, _pct(t.kept, before));
+    }
+
+    function test_OwnSwap_ATenTimesLargerPositionAfterASettledRise_BonusEscrow() public {
+        _largeAfterASettledMove(ESCROW_ID, "+70 %", 1.7e18);
+    }
+
+    function test_OwnSwap_ATenTimesLargerPositionAfterASettledRise_V3BonusVault() public {
+        _largeAfterASettledMove(LP_ID, "+70 %", 1.7e18);
+    }
+
+    function test_OwnSwap_ATenTimesLargerPositionAfterASettledFall_BonusEscrow() public {
+        _largeAfterASettledMove(ESCROW_ID, "-45 %", 0.55e18);
+    }
+
+    function test_OwnSwap_ATenTimesLargerPositionAfterASettledFall_V3BonusVault() public {
+        _largeAfterASettledMove(LP_ID, "-45 %", 0.55e18);
+    }
+
+    /// @dev The measurement of 30 December as a test. The market moved and has stood for 3 hours, so
+    ///      the mean is the price. A position ten times its live size is re-centred on the campaign
+    ///      band with a fitted swap leg, which moves the pool by many hundreds of ticks. It was refused
+    ///      for that swap alone. It goes through, with the bonus its preview announced.
+    function _largeAfterASettledMove(uint256 id, string memory what, uint256 factor) internal {
+        _upgrade();
+        _enlarge(id, 10);
+        uint256 before = _bonus(id);
+        _moveBy(factor);
+        _pass(3 hours);
+        (int24 lower, int24 upper) = _campaignBand();
+        int24 tick = _tick();
+        assertApproxEqAbs(OracleHistory.meanTick(POOL, 1800), tick, 1, "the market has settled");
+
+        IBonusEscrowHooks.Snapshot memory old_ = _position(id);
+        Try memory t = _attempt(id, lower, upper, _fitSwap(id, lower, upper));
+        console2.log(string.concat("=== OWN SWAP, market ", what, " and 3 hours of quiet, ", _subject(id), " x 10"));
+        console2.log("    ticks its own swap moved the pool:", _abs(t.tickAfter - tick));
+        assertTrue(t.ok, "the full re-centre goes through");
+        assertGt(_abs(t.tickAfter - tick), 300, "its own swap moved the pool by over 3 %");
+        assertEq(t.kept, _byValue(before, old_, t.position, tick), "the value result at the settled price, to the wei");
+        assertEq(_previewed(id, t.position), t.kept, "the preview, asked before the swap, said exactly this");
+        assertGe(t.kept * 100, before * 95, "the swap cost under 5 % of the value");
+        console2.log("    bonus after (wei), kept:", t.kept, _pct(t.kept, before));
+    }
+
+    function test_SameSecond_APushIsNotSeen_BonusEscrow() public {
+        _pushInTheSameSecond(ESCROW_ID);
+    }
+
+    function test_SameSecond_APushIsNotSeen_V3BonusVault() public {
+        _pushInTheSameSecond(LP_ID);
+    }
+
+    /// @dev $ASSET is pushed 26 % down and the holder re-ranges around the pushed price, which is USDC
+    ///      only, far under the real price. In the second of the push the rule does not see it: the
+    ///      range is refused at the CURRENT price, where it holds no $ASSET. Left standing for a second
+    ///      the pushed price is the current one, and the mean refuses, as before.
+    function _pushInTheSameSecond(uint256 id) internal {
+        _upgrade();
+        _pass(1);
+        uint256 before = _bonus(id);
+        _moveBy(0.74e18);
+        int24 pushed = _tick();
+        SwapParams memory none;
+
+        Try memory t = _attempt(id, _floor(pushed - 420), _floor(pushed + 420), none);
+        console2.log(string.concat("=== PUSH -26 %, ", _subject(id), " | the same second: ", _name(t.err)));
+        assertEq(t.err, abi.encodeWithSelector(BonusEscrow.BonusTokenShareTooLow.selector, 0, 4_000, false));
+
+        _pass(1);
+        t = _attempt(id, _floor(pushed - 420), _floor(pushed + 420), none);
+        console2.log(string.concat("    one second later: ", _name(t.err)));
+        assertEq(t.err, abi.encodeWithSelector(BonusEscrow.BonusTokenShareTooLow.selector, 0, 4_000, true));
+        assertEq(_bonus(id), before, "nothing lost");
+    }
+
+    function test_SameSecond_ARealJumpUpLeavesNoUsdcUnderThePrice_BonusEscrow() public {
+        _jumpInTheSameSecond(ESCROW_ID);
+    }
+
+    function test_SameSecond_ARealJumpUpLeavesNoUsdcUnderThePrice_LargeBonusEscrow() public {
+        _jumpInTheSameSecond(LARGE_ESCROW_ID);
+    }
+
+    function test_SameSecond_ARealJumpUpLeavesNoUsdcUnderThePrice_V3BonusVault() public {
+        _jumpInTheSameSecond(LP_ID);
+    }
+
+    /// @dev The audit's case on the real pool. Another trader's buy lifts $ASSET by 5 % and by 8 %, and
+    ///      in the same second the holder sells all the $ASSET of the position into a 1.2 % range around
+    ///      the price BEFORE the buy. A second ago, and at the mean, that range held its share; where the
+    ///      pool stands it is USDC only under the price. Refused at the current price, nothing lost. (At
+    ///      10 % the LP vault's own guard stops the swap leg first.)
+    function _jumpInTheSameSecond(uint256 id) internal {
+        _upgrade();
+        _pass(1);
+        uint256 before = _bonus(id);
+        int24 lower = _floor(_tick()) - 60;
+        uint256 snap = vm.snapshotState();
+        for (uint256 factor = 1.05e18; factor <= 1.08e18; factor += 0.03e18) {
+            _moveBy(factor);
+            (, uint256 assetHeld) = _holdings(_position(id));
+            SwapParams memory sellAll = SwapParams(false, assetHeld * 9_999 / 10_000, 0, 0, 0);
+            Try memory t = _attempt(id, lower, lower + 120, sellAll);
+            console2.log(string.concat("=== JUMP in the same second, ", _subject(id), ": ", _name(t.err)));
+            assertEq(t.err, abi.encodeWithSelector(BonusEscrow.BonusTokenShareTooLow.selector, 0, 4_000, false));
+            assertEq(_bonus(id), before, "nothing lost");
+            vm.revertToState(snap);
+            snap = vm.snapshotState();
+        }
+    }
+
     // ──────────────────────── Mechanics ────────────────────────
 
     function _pass(uint256 secs) internal {
         vm.warp(vm.getBlockTimestamp() + secs);
         vm.roll(vm.getBlockNumber() + secs);
+    }
+
+    /// @dev Trades until $ASSET costs `factor` (1e18 = unchanged) times what it costs now.
+    function _moveBy(uint256 factor) internal {
+        _moveTo(uint160(Math.mulDiv(_sqrtPrice(), 1e9, Math.sqrt(factor))));
+    }
+
+    /// @dev Anyone may add liquidity to a position: the market makes `id` `times` its size. The bonus
+    ///      record does not change.
+    function _enlarge(uint256 id, uint256 times) internal {
+        (uint256 usdcHeld, uint256 assetHeld) = _holdings(_position(id));
+        vm.startPrank(market);
+        usdc.approve(address(NPM), type(uint256).max);
+        asset.approve(address(NPM), type(uint256).max);
+        IIncreaseLiquidity(address(NPM))
+            .increaseLiquidity(
+                IIncreaseLiquidity.IncreaseLiquidityParams({
+                tokenId: id,
+                amount0Desired: usdcHeld * (times - 1),
+                amount1Desired: assetHeld * (times - 1),
+                amount0Min: 0,
+                amount1Min: 0,
+                deadline: vm.getBlockTimestamp()
+            })
+            );
+        vm.stopPrank();
     }
 
     /// @dev Trades in the real pool through the real router until the price is `target`.
@@ -313,8 +551,9 @@ contract BonusRebalanceForkTest is Test {
         try VAULT.rebalance(id, lower, upper, swap, vm.getBlockTimestamp()) returns (uint256 newId) {
             t.ok = true;
             t.newId = newId;
-            t.kept = _bonusOf(newId, id == ESCROW_ID);
+            t.kept = _bonusOf(newId, _inEscrow(id));
             t.position = _position(newId);
+            t.tickAfter = _tick();
         } catch (bytes memory err) {
             t.err = err;
         }
@@ -368,18 +607,46 @@ contract BonusRebalanceForkTest is Test {
     }
 
     function _preview(uint256 id, IBonusEscrowHooks.Snapshot memory new_) internal view returns (bytes memory reason) {
-        bytes memory call_ = id == ESCROW_ID
+        bytes memory call_ = _inEscrow(id)
             ? abi.encodeCall(ESCROW.previewRebalance, (id, _position(id), new_))
             : abi.encodeCall(BONUS_VAULT.previewLpRebalance, (id, _position(id), new_));
         bool ok;
-        (ok, reason) = (id == ESCROW_ID ? address(ESCROW) : address(BONUS_VAULT)).staticcall(call_);
+        (ok, reason) = (_inEscrow(id) ? address(ESCROW) : address(BONUS_VAULT)).staticcall(call_);
         assertFalse(ok, "the preview refuses");
+    }
+
+    /// @dev What the preview answers for the move of `id` into `new_`, asked now.
+    function _previewed(uint256 id, IBonusEscrowHooks.Snapshot memory new_) internal view returns (uint256 newAmount) {
+        if (_inEscrow(id)) (, newAmount) = ESCROW.previewRebalance(id, _position(id), new_);
+        else (, newAmount) = BONUS_VAULT.previewLpRebalance(id, _position(id), new_);
     }
 
     // ──────────────────────── Reads ────────────────────────────
 
     function _bonus(uint256 id) internal view returns (uint256) {
-        return _bonusOf(id, id == ESCROW_ID);
+        return _bonusOf(id, _inEscrow(id));
+    }
+
+    function _inEscrow(uint256 id) internal pure returns (bool) {
+        return id == ESCROW_ID || id == LARGE_ESCROW_ID;
+    }
+
+    /// @dev The USDC and the $ASSET inside a position at the pool's price now.
+    function _holdings(IBonusEscrowHooks.Snapshot memory s)
+        internal
+        view
+        returns (uint256 usdcHeld, uint256 assetHeld)
+    {
+        return LiquidityAmounts.getAmountsForLiquidity(
+            _sqrtPrice(),
+            TickMath.getSqrtRatioAtTick(s.tickLower),
+            TickMath.getSqrtRatioAtTick(s.tickUpper),
+            s.liquidity
+        );
+    }
+
+    function _abs(int24 x) internal pure returns (uint256) {
+        return uint256(int256(x < 0 ? -x : x));
     }
 
     function _bonusOf(uint256 id, bool inEscrow) internal view returns (uint256 amount) {
@@ -428,7 +695,7 @@ contract BonusRebalanceForkTest is Test {
     // ──────────────────────── Logs ─────────────────────────────
 
     function _subject(uint256 id) internal pure returns (string memory) {
-        return string.concat(id == ESCROW_ID ? "BonusEscrow #" : "V3BonusVault #", vm.toString(id));
+        return string.concat(_inEscrow(id) ? "BonusEscrow #" : "V3BonusVault #", vm.toString(id));
     }
 
     /// @dev `part / whole` in percent with three decimals, rounded down.

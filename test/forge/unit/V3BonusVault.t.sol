@@ -71,6 +71,11 @@ contract V3BonusVaultTest is StakingV3Harness {
         mathPool.setTicks(_tk(PRICE_TICK + current), _tk(PRICE_TICK + mean));
     }
 
+    /// @dev A trade of the current second has moved `slot0`: the pool stood at `opening` before it.
+    function _setOpening(int24 opening) internal {
+        mathPool.setOpeningTick(_tk(PRICE_TICK + opening));
+    }
+
     function _shareAt(IBonusEscrowHooks.Snapshot memory s, int24 at) internal view returns (uint256) {
         (uint256 value, uint256 held) =
             PositionValue.partsAt(s.liquidity, s.tickLower, s.tickUpper, _tk(PRICE_TICK + at), _assetIsToken0());
@@ -828,6 +833,136 @@ contract V3BonusVaultTest is StakingV3Harness {
         uint256 atCurrent = _byValue(BONUS, newer, 0);
         assertGt(_byValue(BONUS, newer, 800) - atCurrent, BONUS / 100, "over 1 % apart, the current price lower");
         assertEq(_assertMoves(_snap(L), newer), atCurrent, "the smaller of the two");
+    }
+
+    // ──────────────────────── onRebalance: which current price ──
+
+    /// @dev The rebalance's own swap leg moves `slot0` and nothing else: the market stands at its mean.
+    ///      Read at `slot0` this move was refused with {PriceNotSettled}, however long the holder
+    ///      waited; read at the price the transaction started from it goes through, as previewed.
+    function test_OnRebalance_TheRebalancesOwnSwapIsNoMoveOfTheMarket() public {
+        _reserveLp(ID1, alice, BONUS);
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_000, 5_000, L / 3);
+        _setPrices(800, 0);
+        assertGt(_byValue(BONUS, newer, 800) - _byValue(BONUS, newer, 0), BONUS / 100, "read at slot0: refused");
+        _setOpening(0);
+        assertEq(_assertMoves(_snap(L), newer), _byValue(BONUS, newer, 0), "the value result at the market");
+    }
+
+    /// @dev The share is read there too: a narrow range holds about half in ASSET at the market, and
+    ///      under 40 % where the swap leg that bought that half has left `slot0`.
+    function test_OnRebalance_TheShareIsReadBeforeTheOwnSwapToo() public {
+        _reserveLp(ID1, alice, BONUS);
+        IBonusEscrowHooks.Snapshot memory narrow = _at(-420, 420, L * 100);
+        _setPrices(360, 0);
+        assertLt(_shareAt(narrow, 360), 4_000, "at slot0, after the swap leg, under 40 %");
+        assertGe(_shareAt(narrow, 0), 4_000, "at the market it was made for, about half");
+        _setOpening(0);
+        assertEq(_assertMoves(_snap(L), narrow), BONUS, "kept in full");
+    }
+
+    /// @dev The other side: the price rose and stands there, and trades of THIS second (a push, or the
+    ///      rebalance's own swap leg) bring `slot0` back onto the mean. The rule still reads the risen price.
+    function test_OnRebalance_APushInsideTheSameSecondDoesNotMoveTheCurrentPrice() public {
+        _reserveLp(ID1, alice, BONUS);
+        _setPrices(0, 0);
+
+        _setOpening(400);
+        IBonusEscrowHooks.Snapshot memory under = _at(100, 380, L * 10);
+        assertEq(_shareAt(under, 0), 10_000, "at slot0 and at the mean alike it is all ASSET");
+        _assertRefused(under, _tooLow(0, false));
+
+        _setOpening(800);
+        _assertRefused(_at(-1_000, 5_000, L / 3), _notSettled(800, 0));
+    }
+
+    /// @dev A price that is LEFT in the pool is the current price from the next second on.
+    function test_OnRebalance_APriceLeftStandingCountsFromTheNextSecond() public {
+        _reserveLp(ID1, alice, BONUS);
+        IBonusEscrowHooks.Snapshot memory newer = _at(-1_000, 5_000, L / 3);
+        _setPrices(800, 0);
+        _setOpening(0);
+        _assertPreview(ID1, newer, BONUS, _byValue(BONUS, newer, 0));
+
+        mathPool.followSpot();
+        _assertRefused(newer, _notSettled(800, 0));
+    }
+
+    // ──────────────────────── onRebalance: and the price now ───
+
+    /// @dev The audit's case (2026-12-30). A real buy lifts the price by 5 % in this second: a thin range
+    ///      around the old price holds its share at the tick of a second ago and at the mean, and is
+    ///      USDC only under the price that stands now. Refused with a share of zero at the current price;
+    ///      the same range in a quiet second keeps everything.
+    function test_OnRebalance_AfterAJumpOfThisSecondARangeLeftUnderThePriceIsRefused() public {
+        _reserveLp(ID1, alice, BONUS);
+        IBonusEscrowHooks.Snapshot memory thin = _at(-60, 60, L * 1_000);
+        assertGe(_shareAt(thin, 0), 4_000, "its share at the price of a second ago, and at the mean");
+        assertEq(_shareAt(thin, 500), 0, "no ASSET at the price that stands now");
+        _setPrices(500, 0);
+        _setOpening(0);
+        _assertRefused(thin, _tooLow(0, false));
+
+        _setPrices(0, 0);
+        mathPool.followSpot();
+        assertEq(_assertMoves(_snap(L), thin), BONUS, "a quiet second: kept in full");
+    }
+
+    /// @dev Some, and not 40 %: a range that reaches the price now passes with whatever it holds there,
+    ///      which keeps a swap leg that fits its range out of this check. The edge is one tick.
+    function test_OnRebalance_AfterAJumpARangeThatReachesThePriceNowPasses() public {
+        _reserveLp(ID1, alice, BONUS);
+        IBonusEscrowHooks.Snapshot memory reaching = _at(-720, 540, L * 100);
+        assertGe(_shareAt(reaching, 0), 4_000, "its share at the price of a second ago");
+        _setOpening(0);
+
+        _setPrices(540, 0);
+        _assertRefused(reaching, _tooLow(0, false));
+
+        _setPrices(539, 0);
+        _assertPreview(ID1, reaching, BONUS, BONUS);
+
+        _setPrices(500, 0);
+        assertLt(_shareAt(reaching, 500), 4_000, "under 40 % at the price now, and that is enough");
+        assertEq(_assertMoves(_snap(L), reaching), BONUS, "kept in full");
+    }
+
+    /// @dev `slot0` counts for that one thing only. Wherever it stands, the answer is the one of a quiet
+    ///      second at the same opening tick and the same mean, unless the range passes the share at the
+    ///      opening tick and holds no ASSET at `slot0`: then it is refused with a share of zero.
+    function testFuzz_OnRebalance_Slot0CountsForOneThingOnly(
+        int256 slot0Seed,
+        int256 openingSeed,
+        int256 meanSeed,
+        int256 lowerSeed,
+        uint256 widthSeed,
+        uint128 liquiditySeed
+    ) public {
+        int24 mean = int24(bound(meanSeed, -3_000, 3_000));
+        int24 opening = int24(bound(openingSeed, -3_000, 3_000));
+        int24 slot0 = int24(bound(slot0Seed, -30_000, 30_000));
+        int24 lower = int24(bound(lowerSeed, -20_000, 20_000));
+        IBonusEscrowHooks.Snapshot memory newer =
+            _at(lower, lower + int24(int256(bound(widthSeed, 1, 30_000))), uint128(bound(liquiditySeed, 0, 1e30)));
+        _reserveLp(ID1, alice, BONUS);
+        bytes memory call_ = abi.encodeCall(book.previewLpRebalance, (ID1, _snap(L), newer));
+
+        _setPrices(opening, mean);
+        (bool quietOk, bytes memory quiet) = address(book).staticcall(call_);
+
+        _setPrices(slot0, mean);
+        _setOpening(opening);
+        (bool ok, bytes memory answer) = address(book).staticcall(call_);
+        (, uint256 heldNow) = PositionValue.partsAt(
+            newer.liquidity, newer.tickLower, newer.tickUpper, _tk(PRICE_TICK + slot0), _assetIsToken0()
+        );
+        if (slot0 != opening && _shareAt(newer, opening) >= 4_000 && heldNow == 0) {
+            assertFalse(ok, "no ASSET where the pool stands");
+            assertEq(answer, _tooLow(0, false));
+        } else {
+            assertEq(ok, quietOk, "passes or is refused alike");
+            assertEq(answer, quiet, "with the same amount, or the same error");
+        }
     }
 
     /// @dev The window is the bonus vault's own 30 minutes: the LP vault's operator cannot shorten it.

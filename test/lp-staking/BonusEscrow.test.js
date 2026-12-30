@@ -876,6 +876,54 @@ describe("BonusEscrow", function () {
       expect((await escrow.reservationOf(2n)).amount).to.equal(expected);
     });
 
+    it("reads the price before the trades of the current second, not slot0: its own swap is no move of the market", async function () {
+      await reserve(1n, alice, BONUS);
+      const NEW = oriented(-1200, 1500, 300_000n);
+      // The market stands at its mean. The swap leg of this rebalance has just left slot0 8 % away.
+      await pool.setTicks(800 * side(), 0);
+      await pool.setOpeningTick(0);
+      const expected = escrowMovedAmount(BONUS, OLD, NEW, 0, bonusIsToken0);
+      expect((await escrow.previewRebalance(1n, OLD, NEW)).newAmount).to.equal(expected);
+      await asVault((e) => e.onRebalance(1n, 2n, OLD, NEW));
+      expect((await escrow.reservationOf(2n)).amount).to.equal(expected);
+    });
+
+    it("does not see a push inside the same second, and sees a price left standing from the next second on", async function () {
+      await reserve(1n, alice, BONUS);
+      // The price rose by 4 % and stands there; trades of this second bring slot0 back onto the mean.
+      await pool.setTicks(0, 0);
+      await pool.setOpeningTick(400 * side());
+      await expectRefused(oriented(60, 360, 9_000_000n), 0n, false);
+
+      // The other way: slot0 pushed 5 % down in this second, a range around the pushed price.
+      const around = oriented(-930, -90, 9_000_000n);
+      await pool.setTicks(-510 * side(), 0);
+      await pool.setOpeningTick(0);
+      await expectRefused(around, shareBpsAt(around, 0, bonusIsToken0), false);
+      // One second later the pushed price is the current one, and the mean refuses instead.
+      await pool.followSpot();
+      await expectRefused(around, shareBpsAt(around, 0, bonusIsToken0), true);
+    });
+
+    it("after a jump of this second, refuses a range left under the price that stands now, and lets through one that reaches it", async function () {
+      await reserve(1n, alice, BONUS);
+      // A real buy lifts the price by 5 % in this second: the tick of a second ago and the mean stand at the old price.
+      await pool.setTicks(500 * side(), 0);
+      await pool.setOpeningTick(0);
+      const thin = oriented(-60, 60, 90_000_000n);
+      expect(shareBpsAt(thin, 0, bonusIsToken0)).to.be.gte(4_000n);
+      expect(shareBpsAt(thin, 500 * side(), bonusIsToken0)).to.equal(0n);
+      await expectRefused(thin, 0n, false);
+
+      const reaching = oriented(-720, 540, 9_000_000n);
+      expect(shareBpsAt(reaching, 0, bonusIsToken0)).to.be.gte(4_000n);
+      const now = shareBpsAt(reaching, 500 * side(), bonusIsToken0);
+      expect(now).to.be.gt(0n);
+      expect(now).to.be.lt(4_000n);
+      await asVault((e) => e.onRebalance(1n, 2n, OLD, reaching));
+      expect((await escrow.reservationOf(2n)).amount).to.equal(BONUS);
+    });
+
     it("cannot be deployed on a pool that does not hold 30 minutes of history", async function () {
       const Escrow = await ethers.getContractFactory("BonusEscrow");
       await pool.setObservationCardinality(1800);

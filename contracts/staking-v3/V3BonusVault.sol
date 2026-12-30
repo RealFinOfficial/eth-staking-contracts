@@ -50,7 +50,10 @@ interface IV3BonusLpVault {
  *      bonus itself before it calls {reserveStake}, which therefore does not call back.
  *    - the LP reservation of one position ({reserveLp}, the migrator only), keyed by the position's tokenId, with the
  *      exact semantics of `BonusEscrow`: the LP vault's {onRebalance} moves it to the new tokenId
- *      under the same two rules, at the pool's current price and at its mean over
+ *      under the same two rules, at the pool's current price (the one it stood at before the trades
+ *      of the current second, so never the footprint of the rebalance's own swap; and when a trade of
+ *      this second has moved the pool, the new position must also hold SOME of the bonus token at the
+ *      price that stands now, `slot0`, as in `BonusEscrow`) and at its mean over
  *      {VALUATION_WINDOW}: at least {MIN_SHARE_BPS} (40 %) of the new position's value must be the
  *      bonus token, else the rebalance is refused ({BonusTokenShareTooLow}); and the bonus is scaled
  *      by min(1, valueNew / valueOld), the smaller result, so it never grows, or the rebalance is
@@ -245,13 +248,18 @@ contract V3BonusVault is
 
     /// @dev The new position would hold `shareBps` of its value in the bonus token, under the
     ///      `minShareBps` a position with an active LP reservation needs. `atMeanPrice` false: at the
-    ///      current price, so another range is needed. True: the range is fine now but not yet at the
-    ///      pool's mean, so the price has just fallen; the same call passes once the mean has caught up.
+    ///      current price (the pool's, before the trades of the current second), so another range is
+    ///      needed. True: the range is fine now but not yet at the pool's mean, so the price has just
+    ///      fallen; the same call passes once the mean has caught up.
+    ///      Also raised with `shareBps` zero and `atMeanPrice` false when a trade of the current second
+    ///      has moved the pool and the new position holds NONE of the bonus token at the tick the pool
+    ///      stands at now: another range is needed there too.
     error BonusTokenShareTooLow(uint256 shareBps, uint256 minShareBps, bool atMeanPrice);
 
     /// @dev At the pool's mean tick the value alone would leave over 1 % of the bonus less than at the
     ///      current tick: the price has moved and the mean still trails it. The rebalance is refused and
-    ///      not cut; the same call passes once the mean has caught up.
+    ///      not cut; the same call passes once the mean has caught up. `currentTick` is the pool's tick
+    ///      before the trades of the current second, so the rebalance's own swap never raises this.
     error PriceNotSettled(int24 currentTick, int24 meanTick);
 
     // ──────────────────────── Modifiers ────────────────────────
@@ -379,8 +387,10 @@ contract V3BonusVault is
      *      recorded amount (also while no LP vault is linked, which reports no rebalance); a DEAD record
      *      it forfeits, so `newAmount` is zero. No oracle is read in these cases.
      *      Reverts with {BonusTokenShareTooLow} or {PriceNotSettled} when the rebalance would, so a
-     *      site can tell the holder before the wallet signs: pick another range, or wait. An
-     *      estimate: {onRebalance} reads the current tick after the rebalance's own swap.
+     *      site can tell the holder before the wallet signs: pick another range, or wait. It reads
+     *      the two prices {onRebalance} reads, and the rebalance's own swap moves neither: given the
+     *      liquidity the mint really produces, the figure is the one the rebalance leaves, unless
+     *      another trade moves the pool in between.
      */
     function previewLpRebalance(uint256 tokenId, Snapshot calldata old_, Snapshot calldata new_)
         external
@@ -823,13 +833,26 @@ contract V3BonusVault is
     ///      market's doing and not the holder's.
     ///      When the mean's result is lower than the current one by more than 1 % of `amount`, the move
     ///      is refused ({PriceNotSettled}). A lower result at the current tick is never refused for that.
+    ///      The current tick is the pool's tick BEFORE the trades of the current second, read from the
+    ///      pool's oracle beside the mean ({OracleHistory-meanAndOpeningTick}), and not `slot0`, which
+    ///      the rebalance's own swap has just moved: a position's content at a price follows from its
+    ///      range and liquidity alone, so the price the transaction started from is the one to judge at.
+    ///      `slot0` is asked one thing only, between the two share checks: when a trade of this second
+    ///      has moved the pool, the new position must hold SOME of the bonus token at `slot0` as well
+    ///      (a real jump up would otherwise leave a range around the earlier price as USDC only under
+    ///      the price that stands, with the whole bonus). A swap leg that fits its range always does.
     function _scaled(uint256 amount, Snapshot calldata old_, Snapshot calldata new_) private view returns (uint256) {
         V3BonusVaultStorage storage $ = _bonusStorage();
         IUniswapV3Pool lpPool = IUniswapV3Pool(IV3BonusLpVault($.vault).pool());
         bool inToken0 = $.bonusIsToken0;
-        (, int24 currentTick,,,,,) = lpPool.slot0();
-        int24 meanTick = OracleHistory.meanTick(lpPool, VALUATION_WINDOW);
+        (int24 meanTick, int24 currentTick) = OracleHistory.meanAndOpeningTick(lpPool, VALUATION_WINDOW);
         uint256 atCurrent = _movedAt(amount, old_, new_, currentTick, inToken0, false);
+        (, int24 tickNow,,,,,) = lpPool.slot0();
+        if (tickNow != currentTick) {
+            (, uint256 held) =
+                PositionValue.partsAt(new_.liquidity, new_.tickLower, new_.tickUpper, tickNow, inToken0);
+            if (held == 0) revert BonusTokenShareTooLow(0, MIN_SHARE_BPS, false);
+        }
         uint256 atMean = _movedAt(amount, old_, new_, meanTick, inToken0, true);
         // The mean trails a move, and it alone would take more than 1 % of the bonus: wait, do not cut.
         if (atMean < atCurrent && atCurrent - atMean > amount / 100) revert PriceNotSettled(currentTick, meanTick);

@@ -1398,7 +1398,39 @@ notifications (item 15) act only on an active reservation:
   the two, rounded down (zero when the old position is worth nothing); never an increase (I2). Both
   come from `PositionValue.moveAt`. THE REFUSAL: when the result at the mean is lower than the result at
   the current tick by more than 1 % of the bonus, `PriceNotSettled(currentTick, meanTick)` reverts the
-  whole rebalance; a lower result at the current tick never does. The constructor proves the pool can
+  whole rebalance; a lower result at the current tick never does. WHICH CURRENT TICK (30 Dec 2026): the
+  tick the pool stood at BEFORE the trades of the current second, read from the pool's oracle in the
+  same call as the mean (`OracleHistory.meanAndOpeningTick`, one `observe([1800, 1, 0])`: the last
+  second of the tick integral), and NOT `slot0`. A pool writes an observation at the first tick-changing
+  event of a second, with the tick it had before it, so that reading is the spot tick in a quiet second
+  and the tick before the first trade otherwise; two C-Chain blocks can share a second, so the unit is
+  the second. The reason: `onRebalance` runs after the rebalance's own swap leg, which moves `slot0` by
+  hundreds of ticks when the position is large against the pool. Read at `slot0`, that footprint looked
+  like a move of the market: in a calm market #93047 (2,242 USD) into $ASSET only was refused with
+  `PriceNotSettled(294195, 294554)` on every try, a re-centre into a ±4 % range after a move with
+  `BonusTokenShareTooLow`, and the preview, asked before the swap, answered something else. What a
+  position holds at a price follows from its range and liquidity alone, so the price the transaction
+  started from is the one that says what it holds once the pool is back there. Nothing inside the
+  transaction or the same second moves either price; a pushed price counts once it was left standing at
+  the end of an earlier second, and the mean then refuses as before. Measured on a fork of block
+  104,471,000: the refused moves go through with the bonus the preview announced (#93047: 98.985 %;
+  positions of 3,000 to 10,000 USDC three hours after +70 % or −45 %: 99.2 % to 97.0 %, the cost of
+  their own swap), every USDC-only range is still refused, and the open case of 29 December no longer
+  works without own capital or with the push in the rebalance's own second (it still works with a push
+  held over a second, as decided). AND THE PRICE NOW (the audit of the same day): the tick of a second
+  ago cannot see what the MARKET did in this second. After another trader's buy of +5 % or +10 %, a
+  holder who in the same second sold all his $ASSET into a 1.2 % range around the price BEFORE the buy
+  passed both checks and held USDC only, 2.0 % to 6.5 % under the price that stood, with 100 % of the
+  bonus and no capital of his own; reading `slot0` had refused that. So when `slot0` differs from the
+  tick of a second ago, the new position must hold SOME $ASSET at `slot0` as well, else
+  `BonusTokenShareTooLow(0, 4000, false)`. Some and not 40 %: a swap leg that fits its range leaves
+  `slot0` inside it, so the rebalance's own swap never meets the check (every own-swap figure above is
+  unchanged), while 40 % at `slot0` was the refusal this change removed. The audit's cases are refused
+  again, as at `slot0`. What is LEFT in the second of a real jump up: a range that reaches the price
+  that stands, tuned so the pool lands just inside its upper price edge, holds 2.5 % to 7.6 % $ASSET
+  there (measured after +5 % and +10 %) and keeps 98 % to 100 % of the bonus; it starts buying $ASSET
+  on the first dip and holds only $ASSET once the price has fallen through it, and it cannot be moved
+  down afterwards without the 40 %. The constructor proves the pool can
   serve the window forever (`OracleHistory.requireServes`). The record is
   written under the new id (`forfeited` when zero) and deleted under the old one, which the vault
   burns in the same transaction; `BonusMoved(old, new, beneficiary, amount, newAmount)`.
@@ -1648,7 +1680,11 @@ rebalance scaling, early-exit forfeiture, claims before and after funding).
 pool's current tick and at its mean over `VALUATION_WINDOW` = 1800 s, at least `MIN_SHARE_BPS` = 40 % of
 the new position's value must be $ASSET (`BonusTokenShareTooLow`), the bonus becomes
 `amount × min(1, valueNew / valueOld)` with the smaller result, and a result at the mean that is lower
-than at the current tick by more than 1 % of the bonus is refused (`PriceNotSettled`). A refusal reverts
+than at the current tick by more than 1 % of the bonus is refused (`PriceNotSettled`). The current tick
+is the pool's tick before the trades of the current second and not `slot0`, as in item 18 (30 Dec 2026):
+the rebalance's own swap leg is never read as a move of the market; and when a trade of this second has
+moved the pool, the new position must also hold some $ASSET at `slot0` (the same error, a share of zero).
+A refusal reverts
 the whole rebalance (the hook fails closed) and changes nothing; `unstake` never waits. Until then only
 the value counted, at the LP vault's own 300-second TWAP, whose window its operator can change.
 - The Uniswap pool is read through the LP vault (`vault.pool()`); `V3BonusVault.pool()` is the staking

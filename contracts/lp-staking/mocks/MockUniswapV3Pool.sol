@@ -21,6 +21,14 @@ pragma solidity 0.8.38;
  *  reverts `OLD`, as the real pool does, for any `secondsAgo` beyond {historySeconds}
  *  (unlimited by default). {OracleHistory} reads both when a window is set.
  *
+ *  THE OPENING TICK. A real pool reports, one second back, the tick it stood at before the
+ *  trades of the current second: the spot tick while nothing has traded in this second, the tick
+ *  before the first trade otherwise ({OracleHistory-meanAndOpeningTick}). The mock does the same
+ *  for `secondsAgo == 1`, and for that age only: `tickCumulative(0) - tickCumulative(1)` is the
+ *  spot tick, until a test DETACHES it with {setOpeningTick} (a trade of this second has moved
+ *  spot away from it: the rebalance's own swap, or a push). No window but the one second sees it,
+ *  so every mean stays exactly {twapTick}.
+ *
  *  That synthetic series always divides the window exactly, so it can never hand the guard
  *  a remainder. {setTickCumulatives} is the escape hatch: it switches `observe` into a raw
  *  mode that returns two caller-chosen cumulatives verbatim, which is the only way to reach
@@ -51,6 +59,11 @@ contract MockUniswapV3Pool {
     int24 public recentTick;
     /// @notice How long the pool has sat at {recentTick}, in seconds.
     uint32 public recentSeconds;
+    /// @notice The tick `observe` reports for the last second while {openingTickDetached} is set:
+    ///         the tick the pool stood at before the trades of the current second.
+    int24 public openingTick;
+    /// @notice False: the last second reads the spot tick (nothing traded in this second).
+    bool public openingTickDetached;
     /// @notice When true, `observe` reverts the way an under-provisioned pool does.
     bool public observeReverts;
     /// @notice When true, `observe` returns {rawTickCumulatives} verbatim instead of the
@@ -96,6 +109,18 @@ contract MockUniswapV3Pool {
     function setTicks(int24 spot_, int24 mean_) external {
         currentTick = spot_;
         twapTick = mean_;
+    }
+
+    /// @notice A trade of the CURRENT second has moved spot: the pool stood at `tick_` before it,
+    ///         and `observe` reports `tick_` for the last second whatever `slot0` says now.
+    function setOpeningTick(int24 tick_) external {
+        openingTick = tick_;
+        openingTickDetached = true;
+    }
+
+    /// @notice A new second with no trade in it: the last second reads the spot tick again.
+    function followSpot() external {
+        openingTickDetached = false;
     }
 
     function setSqrtPriceX96(uint160 sqrtPriceX96_) external {
@@ -213,6 +238,13 @@ contract MockUniswapV3Pool {
 
         for (uint256 i = 0; i < secondsAgos.length; i++) {
             int56 age = int56(uint56(secondsAgos[i]));
+            if (age == 1) {
+                // The opening tick: one second of the integral, read off the cumulative at age 0.
+                tickCumulatives[i] =
+                    int56(twapTick) * ANCHOR - int56(openingTickDetached ? openingTick : currentTick);
+                secondsPerLiquidityCumulativeX128s[i] = uint160(uint56(ANCHOR - age));
+                continue;
+            }
             // The tick integral over the last `age` seconds: {recentTick} for the most recent
             // {recentSeconds} of them, {twapTick} for the rest. With no recent period this is
             // the plain series `twapTick * (ANCHOR - age)`.

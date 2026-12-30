@@ -36,6 +36,21 @@ import "../interfaces/IUniswapV3Pool.sol";
  *  ({MIN_WINDOW}, {MAX_WINDOW}; `TwapGuard.MIN_TWAP_WINDOW` / `MAX_TWAP_WINDOW` and the adapter's
  *  valuation window read them from here, because Solidity does not let one contract read another
  *  contract's constant by type name) and the one mean-tick computation ({meanTick}).
+ *
+ *  THE OPENING TICK ({meanAndOpeningTick}, 2026-12-30). The tick the pool stood at BEFORE the trades
+ *  of the current second, read from the same `observe` call as the mean. A pool writes an
+ *  observation on the first tick-changing swap (or in-range liquidity change) of a second, and it
+ *  writes the tick it had BEFORE that event, accumulated up to that second. So the tick integral
+ *  over the last ONE second, `tickCumulative(now) - tickCumulative(now - 1)`, is:
+ *    - the spot tick, while nothing has moved the pool in the current second;
+ *    - the tick before the first such event, once something has, whatever followed in that second
+ *      (a second swap of the same second writes nothing).
+ *  Two blocks of one chain can carry the same timestamp (Avalanche C-Chain), so the unit is the
+ *  second and not the block. Unlike `slot0().tick`, this number cannot be moved inside the
+ *  transaction that reads it, nor by anything else in the same second; it moves only with a price
+ *  that was left standing in the pool at the end of an earlier second. A caller that judges its own
+ *  transaction (a rebalance whose swap leg has just moved the pool) reads the market it started
+ *  from, and not its own footprint in it.
  */
 library OracleHistory {
     /// The shortest possible gap between two observations: one second, so the guarantee holds on
@@ -82,5 +97,35 @@ library OracleHistory {
         if (tickDelta < 0 && tickDelta % windowSigned != 0) {
             tick--;
         }
+    }
+
+    /// {meanTick} over `window`, and beside it the tick the pool stood at before the trades of the
+    /// current second (see the library note), from ONE `pool.observe([window, 1, 0])`. A pool that
+    /// serves `window` serves the one second too, so this reverts exactly when {meanTick} does.
+    /// The mean is computed here again, and {meanTick} is left as it was, so the bytecode of every
+    /// contract that only reads the mean (the vault, the zapper, the adapter, the migrator) is
+    /// unchanged by this function's arrival.
+    /// @return mean The arithmetic-mean tick over `window`, exactly as {meanTick} returns it.
+    /// @return opening The tick integral over the last second, which is a tick: the spot tick while
+    ///         the current second has not moved the pool, the tick before its first move otherwise.
+    function meanAndOpeningTick(IUniswapV3Pool pool, uint32 window) internal view returns (int24 mean, int24 opening) {
+        uint32[] memory secondsAgos = new uint32[](3);
+        secondsAgos[0] = window;
+        secondsAgos[1] = 1;
+        secondsAgos[2] = 0;
+
+        (int56[] memory tickCumulatives,) = pool.observe(secondsAgos);
+
+        int56 tickDelta = tickCumulatives[2] - tickCumulatives[0];
+        int56 windowSigned = int56(uint56(window));
+
+        mean = int24(tickDelta / windowSigned);
+        // Solidity truncates toward zero; the oracle convention floors.
+        if (tickDelta < 0 && tickDelta % windowSigned != 0) {
+            mean--;
+        }
+
+        // One second of the integral: no division, so no rounding.
+        opening = int24(tickCumulatives[2] - tickCumulatives[1]);
     }
 }

@@ -49,6 +49,15 @@ import {pathToFileURL} from "node:url";
 // `stable`. Bump the pin and this string together, never one alone.
 export const PINNED_BASIS = "forge-1.7-ir-minimum";
 
+// ── Pinned floors, re-measured 2026-12-30 (the rule reads the price before the current second's trades) ──
+//    OracleHistory lines 19 -> 31 (31 hit), branches 4 -> 5 (5): `meanAndOpeningTick`, one `observe` for the
+//    mean and the last second, with its own floor-rounding branch ({meanTick} is left untouched).
+//    BonusEscrow lines 129 -> 134 (131 hit), branches 26 -> 28 (28); V3BonusVault lines 270 -> 274
+//    (271 hit), branches 47 -> 49 (49): `_scaled` reads both ticks in one statement where it had two, and
+//    asks `slot0` one thing (the audit of the same day: some $ASSET at the price now when the pool has
+//    moved in the second; `_requireHeldNow` in the escrow, inline in the bonus vault), two branches each.
+//    Every new line and branch is hit; the three unhit lines of each contract are the same `--ir-minimum`
+//    artefacts as before, further down in BonusEscrow because of the longer contract note.
 // ── Pinned floors, re-measured 2026-12-29 (the bonus on a rebalance: the 40 % share and the refusal) ──
 //    BonusEscrow lines 120 -> 129 (126 hit), branches 26 unchanged in number: the pool and its window
 //    in the constructor, `previewRebalance`, `_scaled` at two ticks and `_movedAt`.
@@ -245,14 +254,14 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 // | file                        | lines             | branches        |
 // |-----------------------------|-------------------|-----------------|
 // | ApeBondPositionAdapter.sol  | 100.00% (189/189) | 100.00% (43/43) |
-// | BonusEscrow.sol             |  97.67% (126/129) | 100.00% (26/26) |
+// | BonusEscrow.sol             |  97.76% (131/134) | 100.00% (28/28) |
 // | LPStakingVault.sol          |  98.09% (205/209) | 100.00% (37/37) |
 // | LPZapper.sol                |  96.08% (98/102)  | 100.00% (20/20) |
 // | RewardsDistributor.sol      |  97.87% (138/141) | 100.00% (22/22) |
 // | LPEpochRegistry.sol         |  96.46% (109/113) | 100.00% (21/21) |
 // | TokenOverture.sol           |  84.62% (22/26)   | 100.00% (2/2)   |
 // | libraries/TwapGuard.sol     |  97.14% (34/35)   | 100.00% (6/6)   |
-// | libraries/OracleHistory.sol | 100.00% (19/19)   | 100.00% (4/4)   |
+// | libraries/OracleHistory.sol | 100.00% (31/31)   | 100.00% (5/5)   |
 // | libraries/TickMath.sol      | 100.00% (25/25)   | 100.00% (21/21) |
 // | libraries/LiquidityAmounts.sol | 100.00% (15/15) | 100.00% (7/7)  |
 // | libraries/PositionValue.sol | 100.00% (15/15)   | 100.00% (2/2)   |
@@ -312,17 +321,17 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 // than a gap (line numbers as of lane 2: the vault's moved with the allowlist). Each is a call site, an assembly body, an empty OZ initializer or a jump whose effect is
 // asserted by a test that passes in the same run; the inlined site simply loses its mapping:
 //
-//   * the ERC-7201 accessor bodies `$.slot := …` — `LPStakingVault.sol:220`, `BonusEscrow.sol:250`,
+//   * the ERC-7201 accessor bodies `$.slot := …` — `LPStakingVault.sol:220`, `BonusEscrow.sol:276`,
 //     `LPZapper.sol:147`, `RewardsDistributor.sol:168`, `LPEpochRegistry.sol:93`,
 //     `TokenOverture.sol:90`, `libraries/TwapGuard.sol:126`; every getter reaches them and each
 //     file's `test_Storage_*` test reads the pinned slot directly.
 //   * `_disableInitializers();` in each implementation constructor — `LPStakingVault.sol:425`,
-//     `BonusEscrow.sol:322`,
+//     `BonusEscrow.sol:348`,
 //     `LPZapper.sol:257`, `RewardsDistributor.sol:215`, `LPEpochRegistry.sol:112`,
 //     `TokenOverture.sol:98`; each `test_Constructor_DisablesTheImplementationsInitializers`
 //     proves it ran.
 //   * the empty OpenZeppelin initializers — `__Ownable2Step_init();` at
-//     `LPStakingVault.sol:456`, `BonusEscrow.sol:338`, `LPZapper.sol:276`, `RewardsDistributor.sol:243`,
+//     `LPStakingVault.sol:456`, `BonusEscrow.sol:364`, `LPZapper.sol:276`, `RewardsDistributor.sol:243`,
 //     `LPEpochRegistry.sol:120`, `TokenOverture.sol:117`, and `__ERC20Burnable_init();` at
 //     `TokenOverture.sol:114` — kept because the upgrades plugin validates the parent-initializer
 //     chain.
@@ -339,8 +348,8 @@ export const PER_FILE_FLOORS = {
     branches: {found: 43, minHit: 43},
   },
   "contracts/lp-staking/BonusEscrow.sol": {
-    lines: {found: 129, minHit: 126},
-    branches: {found: 26, minHit: 26},
+    lines: {found: 134, minHit: 131},
+    branches: {found: 28, minHit: 28},
   },
   "contracts/lp-staking/LPStakingVault.sol": {
     lines: {found: 262, minHit: 258},
@@ -367,8 +376,8 @@ export const PER_FILE_FLOORS = {
     branches: {found: 6, minHit: 6},
   },
   "contracts/lp-staking/libraries/OracleHistory.sol": {
-    lines: {found: 19, minHit: 19},
-    branches: {found: 4, minHit: 4},
+    lines: {found: 31, minHit: 31},
+    branches: {found: 5, minHit: 5},
   },
   "contracts/lp-staking/libraries/TickMath.sol": {
     lines: {found: 25, minHit: 25},
@@ -391,8 +400,8 @@ export const PER_FILE_FLOORS = {
     branches: {found: 102, minHit: 35},
   },
   "contracts/staking-v3/V3BonusVault.sol": {
-    lines: {found: 270, minHit: 267},
-    branches: {found: 47, minHit: 47},
+    lines: {found: 274, minHit: 271},
+    branches: {found: 49, minHit: 49},
   },
   "contracts/staking-v3/StakingMigrator.sol": {
     lines: {found: 179, minHit: 172},
