@@ -131,8 +131,10 @@ An un-flagged run is byte-for-byte the stack above, with `bonusEscrow = 0`:
   the one the pool stood at BEFORE the trades of the current second, `OracleHistory.meanAndOpeningTick`,
   never `slot0`, which the rebalance's own swap leg has just moved; and when `slot0` differs from it the
   new position must also hold SOME $ASSET at `slot0`, else the same error with a share of zero, so a real
-  jump of this second cannot leave a range around the earlier price as USDC under the price; since
-  2026-12-30); the bonus is scaled
+  jump of this second cannot leave a range around the earlier price as USDC under the price; what the
+  second of a real jump still allows, by decision of 2026-12-31, is a range whose upper price edge the
+  holder's own sale reaches: USDC under the price by the footprint of that sale, see item 18 of
+  `docs/lp-staking-audit-notes.md`; since 2026-12-30); the bonus is scaled
   by `min(1, valueNew / valueOld)` at the same two ticks, the smaller result, and when the mean's result
   is lower than the current tick's by more than 1 % of the bonus the rebalance reverts
   `PriceNotSettled(currentTick, meanTick)` instead (`previewRebalance` shows it beforehand); after

@@ -102,6 +102,13 @@ contract BonusRebalanceForkTest is Test {
         int24 tickAfter;
     }
 
+    /// @dev The holder's move in the second of a jump: the sale of the swap leg and the range it fits.
+    struct OwnSale {
+        SwapParams sale;
+        int24 lower;
+        int24 upper;
+    }
+
     /// @dev One re-centre, tried again every minute.
     struct Plan {
         uint256 id;
@@ -454,15 +461,15 @@ contract BonusRebalanceForkTest is Test {
         assertEq(_bonus(id), before, "nothing lost");
     }
 
-    function test_SameSecond_ARealJumpUpLeavesNoUsdcUnderThePrice_BonusEscrow() public {
+    function test_SameSecond_AfterARealJumpARangeAroundTheEarlierPriceIsRefused_BonusEscrow() public {
         _jumpInTheSameSecond(ESCROW_ID);
     }
 
-    function test_SameSecond_ARealJumpUpLeavesNoUsdcUnderThePrice_LargeBonusEscrow() public {
+    function test_SameSecond_AfterARealJumpARangeAroundTheEarlierPriceIsRefused_LargeBonusEscrow() public {
         _jumpInTheSameSecond(LARGE_ESCROW_ID);
     }
 
-    function test_SameSecond_ARealJumpUpLeavesNoUsdcUnderThePrice_V3BonusVault() public {
+    function test_SameSecond_AfterARealJumpARangeAroundTheEarlierPriceIsRefused_V3BonusVault() public {
         _jumpInTheSameSecond(LP_ID);
     }
 
@@ -470,7 +477,8 @@ contract BonusRebalanceForkTest is Test {
     ///      in the same second the holder sells all the $ASSET of the position into a 1.2 % range around
     ///      the price BEFORE the buy. A second ago, and at the mean, that range held its share; where the
     ///      pool stands it is USDC only under the price. Refused at the current price, nothing lost. (At
-    ///      10 % the LP vault's own guard stops the swap leg first.)
+    ///      10 % the LP vault's own guard stops the swap leg first.) This is ONE shape of the move and
+    ///      not the whole second: see {_ownSaleInTheSecondOfAJump} for what the same second still allows.
     function _jumpInTheSameSecond(uint256 id) internal {
         _upgrade();
         _pass(1);
@@ -488,6 +496,131 @@ contract BonusRebalanceForkTest is Test {
             vm.revertToState(snap);
             snap = vm.snapshotState();
         }
+    }
+
+    function test_SameSecond_AfterARealJumpTheHoldersOwnSaleLeavesUsdcUnderThePrice_BonusEscrow() public {
+        _ownSaleInTheSecondOfAJump(ESCROW_ID);
+    }
+
+    function test_SameSecond_AfterARealJumpTheHoldersOwnSaleLeavesUsdcUnderThePrice_LargeBonusEscrow() public {
+        _ownSaleInTheSecondOfAJump(LARGE_ESCROW_ID);
+    }
+
+    function test_SameSecond_AfterARealJumpTheHoldersOwnSaleLeavesUsdcUnderThePrice_V3BonusVault() public {
+        _ownSaleInTheSecondOfAJump(LP_ID);
+    }
+
+    /// @dev LEFT OPEN by decision of 31 Dec 2026, and pinned here so that it cannot change unseen.
+    ///      Another trader's buy lifts $ASSET by 8 %. In the same second the holder sells the $ASSET of
+    ///      his position with the swap leg, which brings the pool down by the footprint of that sale, and
+    ///      sets the upper price edge of the new range just over the price his own sale left. The range
+    ///      reaches down to the price before the buy, so it holds its 40 % there and at the mean; at
+    ///      `slot0` it holds a sliver of $ASSET, so the check of the price now passes as well. Once the
+    ///      pool is back at the price the buy left, the position is USDC only, under that price by the
+    ///      footprint of the holder's own sale (less the tick spacing), with the bonus and no capital of
+    ///      his own. One second later the same move is refused. It needs a real jump and a transaction
+    ///      in its second, and what it reaches is the state of the open case of 29 Dec: USDC a few
+    ///      percent under the price after a rise. 40 % at `slot0` whenever the price rose in the second
+    ///      would close it, and would refuse honest re-centres whose own swap buys $ASSET; a closure
+    ///      without that cost needs the vault to tell the hooks the price before its own swap.
+    function _ownSaleInTheSecondOfAJump(uint256 id) internal {
+        _upgrade();
+        _pass(1);
+        uint256 before = _bonus(id);
+        int24 mean = OracleHistory.meanTick(POOL, 1800);
+        // Of the tick before the buy and the mean, the lower one is where a range holds less $ASSET.
+        int24 reach = _tick() < mean ? _tick() : mean;
+        _moveBy(1.08e18);
+        uint160 real = _sqrtPrice();
+        int24 jumped = _tick();
+        OwnSale memory m = _fitOwnSale(id, reach);
+
+        Try memory t = _attempt(id, m.lower, m.upper, m.sale);
+        assertTrue(t.ok, "the move goes through in the second of the jump");
+        assertGe(t.kept * 100, before * 99, "with the bonus");
+        uint256 footprint = uint256(int256(t.tickAfter - jumped));
+        uint256 under = uint256(int256(m.lower - jumped));
+        assertGt(under, 0, "the range's upper price edge is under the price the buy left");
+        assertLe(under, footprint, "by no more than the footprint of the holder's own sale");
+        assertGt(under + uint256(int256(SPACING)), footprint, "and by no less than it, the tick spacing aside");
+
+        // One second later the pool's price of a second ago is the price the buy left: refused.
+        uint256 snap = vm.snapshotState();
+        _pass(1);
+        Try memory late = _attempt(id, m.lower, m.upper, m.sale);
+        assertEq(late.err, abi.encodeWithSelector(BonusEscrow.BonusTokenShareTooLow.selector, 0, 4_000, false));
+        vm.revertToState(snap);
+
+        _ownSaleForReal(id, m, real, t.kept);
+        console2.log(
+            string.concat("=== OWN SALE in the second of a jump of +8 %, ", _subject(id), " (left open by decision)")
+        );
+        console2.log("    the holder's own sale moved the pool, ticks:", footprint);
+        console2.log("    the position is USDC only, its upper price edge under the price, ticks:", under);
+        console2.log("    bonus after (wei), kept:", t.kept, _pct(t.kept, before));
+    }
+
+    /// @dev The sale that fits its range: bisection on what the mint leaves over, on trials rolled back.
+    function _fitOwnSale(uint256 id, int24 reach) internal returns (OwnSale memory best) {
+        (, uint256 assetHeld) = _holdings(_position(id));
+        uint256 least = type(uint256).max;
+        uint256 low = assetHeld / 3;
+        uint256 high = assetHeld * 9_999 / 10_000;
+        for (uint256 i = 0; i < 14; ++i) {
+            OwnSale memory c;
+            c.sale = SwapParams(false, (low + high) / 2, 0, 0, 0);
+            (c.lower, c.upper) = _rangeJustOverThePrice(_tickAfter(id, c.sale), reach);
+            (bool ok, uint256 left0, uint256 left1) = _trial(id, c.lower, c.upper, c.sale);
+            if (ok && left0 + left1 < least) {
+                least = left0 + left1;
+                best = c;
+            }
+            // USDC left over: too much $ASSET was sold for the sliver at the top of the range.
+            if (!ok || left0 > left1) high = c.sale.amountIn;
+            else low = c.sale.amountIn;
+        }
+    }
+
+    /// @dev The same move for real, and then the market brings the pool back to the price the buy left.
+    function _ownSaleForReal(uint256 id, OwnSale memory m, uint160 real, uint256 kept) internal {
+        address staker = VAULT.stakerOf(id);
+        vm.prank(staker);
+        uint256 newId = VAULT.rebalance(id, m.lower, m.upper, m.sale, vm.getBlockTimestamp());
+        _moveTo(real);
+        (uint256 usdcHeld, uint256 assetLeft) = _holdings(_position(newId));
+        assertEq(assetLeft, 0, "USDC only once the pool is back at the price the buy left");
+        assertGt(usdcHeld, 0, "and all of it is there");
+        assertEq(_bonusOf(newId, _inEscrow(id)), kept, "with the bonus the rebalance left");
+    }
+
+    /// @dev A range whose upper price edge (its lower tick) lies just over the price at `spot`, so the
+    ///      position holds a sliver of $ASSET there, and which reaches far enough down to hold at least
+    ///      41 % $ASSET at `reach`.
+    function _rangeJustOverThePrice(int24 spot, int24 reach) internal pure returns (int24 lower, int24 upper) {
+        lower = _floor(spot - 1);
+        upper = _floor(lower + int24((int256(reach - lower) * 100) / 46));
+        if (upper < lower + SPACING) upper = lower + SPACING;
+        while (upper > lower + SPACING) {
+            (uint256 value, uint256 held) = PositionValue.partsAt(1e18, lower, upper, reach, false);
+            if (held * 10_000 >= value * 4_100) break;
+            upper -= SPACING;
+        }
+    }
+
+    /// @dev Where the pool stands after the swap leg of a rebalance of `id`: a trial on the campaign
+    ///      band with the two hooks mocked, rolled back. The range does not matter to the swap.
+    function _tickAfter(uint256 id, SwapParams memory swap) internal returns (int24 tick) {
+        (int24 lower, int24 upper) = _campaignBand();
+        bytes memory hook = abi.encodeWithSelector(IBonusEscrowHooks.onRebalance.selector);
+        vm.mockCall(address(ESCROW), hook, "");
+        vm.mockCall(address(BONUS_VAULT), hook, "");
+        address staker = VAULT.stakerOf(id);
+        uint256 snap = vm.snapshotState();
+        vm.prank(staker);
+        VAULT.rebalance(id, lower, upper, swap, vm.getBlockTimestamp());
+        tick = _tick();
+        vm.revertToState(snap);
+        vm.clearMockedCalls();
     }
 
     // ──────────────────────── Mechanics ────────────────────────

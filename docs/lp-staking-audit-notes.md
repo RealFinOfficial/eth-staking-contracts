@@ -1430,7 +1430,22 @@ notifications (item 15) act only on an active reservation:
   that stands, tuned so the pool lands just inside its upper price edge, holds 2.5 % to 7.6 % $ASSET
   there (measured after +5 % and +10 %) and keeps 98 % to 100 % of the bonus; it starts buying $ASSET
   on the first dip and holds only $ASSET once the price has fallen through it, and it cannot be moved
-  down afterwards without the 40 %. The constructor proves the pool can
+  down afterwards without the 40 %. THE POOL LANDS THERE BY THE HOLDER'S OWN SALE (audit of 31 Dec
+  2026): the swap leg sells the position's $ASSET and brings the pool down by the footprint of that
+  sale, and the range's upper price edge is set just over the price the sale left. Once the market has
+  brought the pool back to the price the buy left, the position is USDC only, under that price by that
+  footprint less the tick spacing, with the whole bonus and no capital of the holder's own: 1.6 % to
+  2.2 % for #93203 and #93047, 5.1 % for a position of 5,000 USD and 6.2 % for one of 7,000 USD after
+  +10 % (fork of block 104,471,000); in a calm market the same move is refused at the tick of a
+  second ago, and one second after the buy it is refused too. LEFT AS IT IS by decision of 31 Dec
+  2026: it needs a real jump and a transaction in its second, and what it reaches is the state of the
+  open case of 29 Dec (USDC a few percent under the price after a rise). 40 % at `slot0` whenever the
+  price rose in the second closes it and was tried, and refuses honest re-centres whose own swap buys
+  $ASSET (#93047 and #93203 on ±4 % after a rise, 10,000 USDC on the campaign band after +70 %); a
+  closure without that cost needs the LP vault to pass the hooks the price before its own swap.
+  Pinned by `test_SameSecond_AfterARealJumpTheHoldersOwnSaleLeavesUsdcUnderThePrice_*` in
+  `BonusRebalanceFork.t.sol` (pinned block: 151, 211 and 31 ticks under the price for #93203, #93047
+  and #93168 after +8 %, 100 % of the bonus). The constructor proves the pool can
   serve the window forever (`OracleHistory.requireServes`). The record is
   written under the new id (`forfeited` when zero) and deleted under the old one, which the vault
   burns in the same transaction; `BonusMoved(old, new, beneficiary, amount, newAmount)`.
