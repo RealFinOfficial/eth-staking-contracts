@@ -81,6 +81,21 @@ contract ApeBondCampaignFeeTest is ApeBondHarness {
         assertEq(receiver, address(0), "and cleared");
     }
 
+    /// @dev The adapter as its own receiver would "forward" the fee to itself: the balance would stay and pay
+    ///      the fee of every later deposit. Refused at any share, zero included.
+    function test_SetCampaignFee_RefusesTheAdapterItself() public {
+        uint16[3] memory shares = [uint16(0), FEE_BPS, 10_000];
+        for (uint256 i = 0; i < shares.length; ++i) {
+            vm.expectRevert(
+                abi.encodeWithSelector(ApeBondPositionAdapter.InvalidFeeReceiver.selector, address(adapter))
+            );
+            adapter.setCampaignFee(CAMPAIGN, shares[i], address(adapter));
+        }
+        (uint16 bps, address receiver) = adapter.campaignFees(CAMPAIGN);
+        assertEq(bps, 0, "nothing was stored");
+        assertEq(receiver, address(0), "nothing was stored");
+    }
+
     /// @dev The two settings are apart: either order works, and neither writes the other.
     function test_SetCampaignFee_AndSetCampaignLeaveEachOtherAlone() public {
         adapter.setCampaignFee(OTHER_CAMPAIGN, FEE_BPS, feeReceiver); // before the campaign exists

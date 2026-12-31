@@ -283,6 +283,17 @@
   {
     "inputs": [
       {
+        "internalType": "address",
+        "name": "feeReceiver",
+        "type": "address"
+      }
+    ],
+    "name": "InvalidFeeReceiver",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
         "internalType": "uint32",
         "name": "window",
         "type": "uint32"

@@ -162,7 +162,9 @@ An un-flagged run is byte-for-byte the stack above, with `bonusEscrow = 0`:
   least that share of the position's LOWEST value at three prices (the valuation mean, `slot0`, the
   vault's own mean) in the pool's token that is not the bonus token, else
   `FeeBelowRequired(paid, required)`; the adapter then forwards its WHOLE balance of that token
-  (`CampaignFeeForwarded`). The scripts refuse a campaign without a fee setting. **A bonus needs 40 %
+  (`CampaignFeeForwarded`; the adapter itself is refused as the receiver, `InvalidFeeReceiver`). The scripts
+  refuse a campaign without a fee setting, and `lp-timelock.js` refuses to make an adapter live that has one
+  switched on. **A bonus needs 40 %
   `$ASSET` in the position (2026-12-31)**: `BonusTokenShareTooLow`, the escrow's rebalance rule at the
   purchase with its constants (`SHARE_WINDOW` 1800, `MIN_SHARE_BPS` 4000), at the tick before this
   second's trades and at the 30-minute mean, some of it at `slot0`; not asked without a bonus. The
@@ -533,6 +535,8 @@ scripts/             — Deployment and interaction scripts (see scripts/README.
                               drift apart
   lib/proxies.js            — deployContract / deployProxyPair: the one code path every proxy is
                               born through (validate, implementation, LPProxy, forceImport)
+  lib/campaign-fee.js       — The one read of a campaign's fee on an adapter; null = an adapter from
+                              before the fee (used by lib/apebond.js, deploy-apebond.js, lp-timelock.js)
   lib/oracle.js             — The 30-minute oracle check (1,801 slots, 1,800 s of history) that
                               deploy-staking-v3.js, deploy-apebond.js (activate, replace-adapter) and
                               deploy-implementation.js (BonusEscrow) make before they send

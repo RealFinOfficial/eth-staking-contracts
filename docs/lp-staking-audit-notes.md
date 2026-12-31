@@ -1134,7 +1134,7 @@ cannot be used to escape the delay it is changing.
 | `LPTimelock` | 6,550 | 18,026 |
 | `LPProxy` | 163 | 24,413 |
 | `ApeBondPositionAdapter` (lane 2) | 10,180 | 14,396 |
-| `ApeBondPositionAdapter` (final, 31 Dec 2026: the fee and the 40 % rule) | 17,592 | 6,984 |
+| `ApeBondPositionAdapter` (final, 31 Dec 2026: the fee and the 40 % rule) | 17,644 | 6,932 |
 | `BonusEscrow` (implementation, lane 2) | 9,086 | 15,490 |
 
 The vault grew 15,256 -> 16,516 B for the bonus-escrow link and the two notifications (item 15);
@@ -1329,9 +1329,11 @@ USDC transfer in ApeBond's route, and its PositionForwarder, the only allowed ca
 anyone. So a position could reach `depositFor` and get the bonus without the fee; it was tried once
 (#93177, 25 Dec 2026). Now the route sends the fee to the adapter just before the deposit:
 - THE SETTING: `setCampaignFee(campaignId, feeBps, feeReceiver)`, owner (the timelock), at most 10,000 bps,
-  no share without a receiver (`FeeBpsTooHigh`, `ZeroAddress`). It is stored apart from `CampaignConfig`,
+  no share without a receiver (`FeeBpsTooHigh`, `ZeroAddress`), and never the adapter itself as the receiver
+  (`InvalidFeeReceiver`): the fee would stay there and pay for every later deposit. It is stored apart from `CampaignConfig`,
   so `setCampaign` neither reads nor changes it. A campaign without a setting asks for no fee, and the
-  scripts refuse to configure or enable one (`scripts/lib/apebond.js`, `scripts/lp-timelock.js`).
+  scripts refuse to configure or enable one, and to make an adapter live that has one switched on
+  (`scripts/lib/apebond.js`, `scripts/lp-timelock.js`).
 - THE FEE TOKEN is the pool's token that is not the bonus token (USDC).
 - THE FLOOR: ApeBond's fee is 2.5 % of the purchase's INPUT, which the adapter cannot see. It asks for
   `feeBps` (250) of the LOWEST of the position's values at three prices: the mean over `valuationWindow`,

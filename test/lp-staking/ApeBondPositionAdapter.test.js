@@ -797,6 +797,10 @@ describe("ApeBondPositionAdapter", function () {
         .to.be.revertedWithCustomError(adapter, "FeeBpsTooHigh")
         .withArgs(10_001);
       await expect(adapter.setCampaignFee(CAMPAIGN, FEE_BPS, ZERO)).to.be.revertedWithCustomError(adapter, "ZeroAddress");
+      // The adapter itself: the fee would stay and pay for every later deposit.
+      await expect(adapter.setCampaignFee(CAMPAIGN, FEE_BPS, adapterAddr))
+        .to.be.revertedWithCustomError(adapter, "InvalidFeeReceiver")
+        .withArgs(adapterAddr);
       for (const caller of [guardian, stranger]) {
         await expect(adapter.connect(caller).setCampaignFee(CAMPAIGN, 0, ZERO))
           .to.be.revertedWithCustomError(adapter, "OwnableUnauthorizedAccount")

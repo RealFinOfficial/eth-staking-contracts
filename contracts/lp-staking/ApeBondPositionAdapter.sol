@@ -429,6 +429,10 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
     /// @dev `feeBps` above 10,000 (more than the whole value).
     error FeeBpsTooHigh(uint16 feeBps);
 
+    /// @dev The fee receiver is this adapter: the forward would leave the fee here, where it would pay
+    ///      for every later deposit.
+    error InvalidFeeReceiver(address feeReceiver);
+
     /// @dev The adapter holds less of the fee token than the campaign's fee on this position: the
     ///      router did not transfer the fee, or not all of it, before the deposit.
     error FeeBelowRequired(uint256 paid, uint256 required);
@@ -808,11 +812,13 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
      *      is measured on the lowest of the position's values at three prices, not on the
      *      purchase's input amount, which this contract cannot see: see {_forwardFee}.
      * @param feeBps The required share of the position's value, in basis points (<= 10,000).
-     * @param feeReceiver The address the fee is forwarded to; not zero when `feeBps` is above zero.
+     * @param feeReceiver The address the fee is forwarded to; not zero when `feeBps` is above zero,
+     *        and never this adapter, where one fee would stay and pay for every later deposit.
      */
     function setCampaignFee(bytes32 campaignId, uint16 feeBps, address feeReceiver) external onlyOwner {
         if (feeBps > BPS) revert FeeBpsTooHigh(feeBps);
         if (feeBps > 0 && feeReceiver == address(0)) revert ZeroAddress();
+        if (feeReceiver == address(this)) revert InvalidFeeReceiver(feeReceiver);
         campaignFees[campaignId] = CampaignFee({feeBps: feeBps, feeReceiver: feeReceiver});
         emit CampaignFeeSet(campaignId, feeBps, feeReceiver);
     }
