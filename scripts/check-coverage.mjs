@@ -49,6 +49,10 @@ import {pathToFileURL} from "node:url";
 // `stable`. Bump the pin and this string together, never one alone.
 export const PINNED_BASIS = "forge-1.7-ir-minimum";
 
+// ── Pinned floors, re-measured 2026-12-31 (the final adapter: the fee passes through, the 40 % rule) ──
+//    ApeBondPositionAdapter lines 189 -> 225 (225 hit), branches 43 -> 51 (51): `setCampaignFee`, the floor
+//    at three prices and the forward (`_forwardFee`, `_valueInFeeToken`), the share rule (`_requireShare`,
+//    `_requireShareAt`) and the constructor's check of its window. No other file moved.
 // ── Pinned floors, re-measured 2026-12-30 (the rule reads the price before the current second's trades) ──
 //    OracleHistory lines 19 -> 31 (31 hit), branches 4 -> 5 (5): `meanAndOpeningTick`, one `observe` for the
 //    mean and the last second, with its own floor-rounding branch ({meanTick} is left untouched).
@@ -253,7 +257,7 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 //
 // | file                        | lines             | branches        |
 // |-----------------------------|-------------------|-----------------|
-// | ApeBondPositionAdapter.sol  | 100.00% (189/189) | 100.00% (43/43) |
+// | ApeBondPositionAdapter.sol  | 100.00% (225/225) | 100.00% (51/51) |
 // | BonusEscrow.sol             |  97.76% (131/134) | 100.00% (28/28) |
 // | LPStakingVault.sol          |  98.09% (205/209) | 100.00% (37/37) |
 // | LPZapper.sol                |  96.08% (98/102)  | 100.00% (20/20) |
@@ -344,8 +348,8 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 // contrived tests that could not move them.
 export const PER_FILE_FLOORS = {
   "contracts/lp-staking/ApeBondPositionAdapter.sol": {
-    lines: {found: 189, minHit: 189},
-    branches: {found: 43, minHit: 43},
+    lines: {found: 225, minHit: 225},
+    branches: {found: 51, minHit: 51},
   },
   "contracts/lp-staking/BonusEscrow.sol": {
     lines: {found: 134, minHit: 131},
