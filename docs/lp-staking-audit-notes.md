@@ -1355,8 +1355,13 @@ anyone. So a position could reach `depositFor` and get the bonus without the fee
   after the fall. The purchase reverts, the buyer keeps the money, and the same purchase passes minutes later. The value at the price before the purchase's own swap, which the 40 % rule already
   reads, would leave no such case: the fee sent was 2.7 % or more above it in every cell. Not built; a
   decision for krumbgf and Vladimir.
-- The floor can be pushed: a price pushed down inside the transaction lowers it by a few percent at a
-  larger cost (krumbgf's figures of 29 Dec 2026: 1.61 USDC saved for 16.79 USD on a purchase of 1,600 USDC).
+- The floor can be pushed: a price pushed down inside the transaction lowers it, at a cost that exceeds the
+  gain for small positions and not for very large ones, with the break-even between 10,000 and 100,000
+  USDC. Measured on a fork of C-Chain at block 104,537,600, with `slot0` pushed 900 ticks down in the
+  depositing second and back afterwards by a caller who supplies both tokens himself: the fee asked falls by
+  4.2 %, about 0.1 % of the position's value, and against paying the full 2.5 % he ends with −18.02 USDC at a
+  position of 1,600 USDC, −9.59 at 10,000, +80.72 at 100,000 and +983.81 at 1,000,000 (gas not counted, a
+  rounding offset of about 0.012 % of the size included).
 
 **The 40 % rule at the purchase (31 Dec 2026, krumbgf's request of 29 Dec).** The band is placed around
 spot, and spot is checked only against the vault's 5-minute mean. A price held 50 % down for five
