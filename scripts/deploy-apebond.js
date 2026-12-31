@@ -6,6 +6,7 @@ const pools = require("./lib/pools");
 const apebond = require("./lib/apebond");
 const { deployContract } = require("./lib/proxies");
 const { requireVaultPoolServes } = require("./lib/oracle");
+const { NO_FEE_GETTER, readCampaignFeeOnChain } = require("./lib/campaign-fee");
 // Infura caps `eth_getLogs` at 10,000 blocks per call: one chunked scanner for every script.
 const { MAX_LOG_CHUNK, logChunkFor, scanLogs } = require("./lib/logs");
 const { deployImplementation } = require("./deploy-implementation");
@@ -352,7 +353,8 @@ async function main() {
   const apeBondGuardian = apebond.readAddress("LP_APEBOND_GUARDIAN", before.guardian);
   const soulZapCallers = apebond.readAddressList("LP_APEBOND_SOULZAP_CALLERS");
   const facts = await apebond.readPoolFacts(vaultAddress, bonusToken);
-  const campaign = apebond.readCampaign(facts, minCliffSeconds);
+  const recordedAdapters = adapterEntry ? [adapterEntry.address, adapterEntry.pendingAdapter].filter(Boolean) : [];
+  const campaign = apebond.readCampaign(facts, minCliffSeconds, recordedAdapters);
 
   const minDelay = await timelock.getMinDelay();
   const waitPollMs = Number(process.env.LP_APEBOND_WAIT_POLL_MS || DEFAULT_WAIT_POLL_MS);
@@ -814,11 +816,11 @@ async function printAdapterConfig(adapterAddress, { campaignIds, callers }) {
         `    enabled ${c.enabled}, downTicks ${c.downTicks}, upTicks ${c.upTicks}, toleranceTicks ${c.toleranceTicks}, ` +
         `bonusCliffSeconds ${c.bonusCliffSeconds}, bonusBps ${c.bonusBps}, minBonusAmount ${c.minBonusAmount}`
     );
-    const fee = await adapter.campaignFees(id).catch(() => null);
+    const fee = await readCampaignFeeOnChain(hre.ethers.provider, adapterAddress, id);
     console.log(
       fee === null
         ? "    WARN  no campaignFees(): an adapter from before the fee. It asks no deposit for ApeBond's fee"
-        : `    ${fee.feeBps === 0n ? "WARN  " : ""}fee ${fee.feeBps} bps to ${fee.feeReceiver}`
+        : `    ${fee.feeBps === 0 ? "WARN  " : ""}fee ${fee.feeBps} bps to ${fee.feeReceiver}`
     );
     for (const router of routers) {
       console.log(`    campaignCallers(${id}, ${router}): ${await adapter.campaignCallers(id, router)}`);
@@ -993,9 +995,9 @@ async function checkAdapterHistory(check, { adapterAddress, timelockAddress, rec
       console.log(`  (d) no fee in the record of campaign ${c.id} (an adapter from before the fee): not compared`);
       continue;
     }
-    const fee = await adapter.campaignFees(c.id);
+    const fee = await readCampaignFeeOnChain(hre.ethers.provider, adapterAddress, c.id);
     for (const field of ["feeBps", "feeReceiver"]) {
-      check(`(d) campaignFees(${c.id}).${field} (live vs record)`, fee[field], c[field]);
+      check(`(d) campaignFees(${c.id}).${field} (live vs record)`, fee ? fee[field] : NO_FEE_GETTER, c[field]);
     }
   }
 }
@@ -1031,7 +1033,8 @@ async function recordReplacement({ chainId, adapterAddress, previousAdapter, sou
   if (campaign) {
     const permitted = [];
     for (const caller of soulZapCallers) if (await adapter.campaignCallers(campaign.id, caller)) permitted.push(caller);
-    campaigns.push(apebond.campaignRecord(campaign, permitted));
+    const fee = await readCampaignFeeOnChain(hre.ethers.provider, adapterAddress, campaign.id);
+    campaigns.push(apebond.campaignRecord(campaign, permitted, fee));
   }
   pools.recordDeployment(chainId, ADAPTER_KIND, adapterAddress, {
     ...(pending && current.pendingAdapterTx ? { deployTx: current.pendingAdapterTx } : {}),

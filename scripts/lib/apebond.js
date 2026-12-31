@@ -1,6 +1,7 @@
 const hre = require("hardhat");
 const pools = require("./pools");
 const { deployContract, deployProxyPair } = require("./proxies");
+const { NO_FEE_GETTER, readCampaignFeeOnChain } = require("./campaign-fee");
 
 // The ApeBond route's deployment pieces, shared by the two scripts that deploy it:
 //
@@ -368,15 +369,17 @@ function campaignIdFrom(raw) {
  *   LP_APEBOND_CAMPAIGN_ENABLED   1 to accept deposits at once, 0 to configure it switched off (1)
  *   LP_APEBOND_FEE_BPS            the fee every deposit must bring, in basis points of the position's
  *                                 value, 1..10,000 (required; ApeBond's 2.5 % is 250)
- *   LP_APEBOND_FEE_RECEIVER       who the adapter forwards it to (required)
+ *   LP_APEBOND_FEE_RECEIVER       who the adapter forwards it to (required); never an adapter
  *
  * A campaign without a fee setting is REFUSED (krumbgf's request of 29 Dec 2026): the adapter would ask
  * for none, and a position that went round ApeBond's page would get the bonus without ApeBond's fee.
  *
  * @param {{tickSpacing: number, bonusDecimals: number}} pool
  * @param {bigint} minCliffSeconds the adapter's cliff floor, from {@link readMinCliff}
+ * @param {string[]} adapters the adapters this chain already records (live, pending): none may be the
+ *                            fee receiver. A new one is checked by {@link wireAdapter}, once it exists
  */
-function readCampaign({ tickSpacing, bonusDecimals }, minCliffSeconds) {
+function readCampaign({ tickSpacing, bonusDecimals }, minCliffSeconds, adapters = []) {
   const rawId = process.env.LP_APEBOND_CAMPAIGN_ID;
   if (!rawId || rawId.trim() === "") return null;
   const id = campaignIdFrom(rawId);
@@ -416,13 +419,13 @@ function readCampaign({ tickSpacing, bonusDecimals }, minCliffSeconds) {
   return {
     id,
     label,
-    fee: readCampaignFee(label),
+    fee: readCampaignFee(label, adapters),
     config: { enabled, downTicks, upTicks, toleranceTicks, bonusCliffSeconds, bonusBps, minBonusAmount },
   };
 }
 
 /** LP_APEBOND_FEE_BPS and LP_APEBOND_FEE_RECEIVER, both required: see {@link readCampaign}. */
-function readCampaignFee(label) {
+function readCampaignFee(label, adapters) {
   const unset = (name) => (process.env[name] || "").trim() === "";
   if (unset("LP_APEBOND_FEE_BPS") || unset("LP_APEBOND_FEE_RECEIVER")) {
     throw new Error(
@@ -433,14 +436,27 @@ function readCampaignFee(label) {
   const feeBps = Number(readInteger("LP_APEBOND_FEE_BPS", { min: 1, max: MAX_BPS }));
   const feeReceiver = readAddress("LP_APEBOND_FEE_RECEIVER");
   if (feeReceiver === hre.ethers.ZeroAddress) throw new Error("LP_APEBOND_FEE_RECEIVER is the zero address");
+  for (const adapter of adapters) refuseAdapterAsReceiver(feeReceiver, adapter);
   return { feeBps, feeReceiver };
+}
+
+/**
+ * `setCampaignFee` refuses the adapter as its own fee receiver (`InvalidFeeReceiver`): the fee would stay
+ * there and pay for every later deposit. An older adapter could not even move it.
+ */
+function refuseAdapterAsReceiver(feeReceiver, adapter) {
+  if (!sameValue(feeReceiver, adapter)) return;
+  throw new Error(`LP_APEBOND_FEE_RECEIVER ${feeReceiver} is the adapter itself: the fee must leave it, name ApeBond's address`);
 }
 
 /**
  * A campaign as `deployments.json` records it: every number a string or a plain number, nothing
  * a BigInt. `downPct` / `upPct` are the price moves the two offsets stand for, for the reader only.
+ * `fee` is what the record says about the fee: the environment's by default, for what a run EXPECTS;
+ * a run that records what IS passes the adapter's own ({@link readCampaignFeeOnChain}), and null, an
+ * adapter without the getter, leaves the two fields out.
  */
-function campaignRecord(campaign, callers) {
+function campaignRecord(campaign, callers, fee = campaign.fee) {
   const c = campaign.config;
   return {
     id: campaign.id,
@@ -454,8 +470,7 @@ function campaignRecord(campaign, callers) {
     bonusCliffSeconds: c.bonusCliffSeconds.toString(),
     bonusBps: Number(c.bonusBps),
     minBonusAmount: c.minBonusAmount.toString(),
-    feeBps: campaign.fee.feeBps,
-    feeReceiver: campaign.fee.feeReceiver,
+    ...(fee ? { feeBps: fee.feeBps, feeReceiver: fee.feeReceiver } : {}),
     callers,
   };
 }
@@ -564,6 +579,7 @@ async function wireAdapter({ chainId, deployer, adapterAddress, timelockAddress,
     timelock: timelockAddress,
   });
 
+  if (campaign) refuseAdapterAsReceiver(campaign.fee.feeReceiver, adapterAddress);
   if (state === "deployer" || state === "pending") {
     if (state === "pending") {
       console.log(
@@ -629,8 +645,8 @@ async function wireAdapter({ chainId, deployer, adapterAddress, timelockAddress,
     if (campaign) {
       const { feeBps, feeReceiver } = campaign.fee;
       // An adapter from before the fee does not answer: there its setting is missing for good.
-      const currentFee = await adapter.campaignFees(campaign.id).catch(() => ({ feeBps: 0n, feeReceiver: "" }));
-      if (Number(currentFee.feeBps) !== feeBps || !sameValue(currentFee.feeReceiver, feeReceiver)) {
+      const currentFee = await readCampaignFeeOnChain(hre.ethers.provider, adapterAddress, campaign.id);
+      if (!currentFee || currentFee.feeBps !== feeBps || !sameValue(currentFee.feeReceiver, feeReceiver)) {
         missing.push(`setCampaignFee(${campaign.id}, ${feeBps}, ${feeReceiver})`);
       }
       const current = await adapter.campaigns(campaign.id);
@@ -665,7 +681,8 @@ async function wireAdapter({ chainId, deployer, adapterAddress, timelockAddress,
       if (current.downTicks > 0n && current.upTicks > 0n) {
         const permitted = [];
         for (const caller of soulZapCallers) if (await adapter.campaignCallers(campaign.id, caller)) permitted.push(caller);
-        campaigns.push(campaignRecord(campaign, permitted));
+        const fee = await readCampaignFeeOnChain(hre.ethers.provider, adapterAddress, campaign.id);
+        campaigns.push(campaignRecord(campaign, permitted, fee));
       }
     }
     pools.recordDeployment(chainId, ADAPTER_KIND, address, {
@@ -786,9 +803,10 @@ async function checkRoute(check, { vaultAddress, escrowAddress, adapterAddress, 
     check(`campaign ${campaign.label}.bonusCliffSeconds`, c.bonusCliffSeconds, w.bonusCliffSeconds);
     check(`campaign ${campaign.label}.bonusBps`, c.bonusBps, w.bonusBps);
     check(`campaign ${campaign.label}.minBonusAmount`, c.minBonusAmount, w.minBonusAmount);
-    const fee = await adapter.campaignFees(campaign.id);
-    check(`campaign ${campaign.label}.feeBps`, fee.feeBps, campaign.fee.feeBps);
-    check(`campaign ${campaign.label}.feeReceiver`, fee.feeReceiver, campaign.fee.feeReceiver);
+    const fee = await readCampaignFeeOnChain(hre.ethers.provider, adapterAddress, campaign.id);
+    for (const field of ["feeBps", "feeReceiver"]) {
+      check(`campaign ${campaign.label}.${field}`, fee ? fee[field] : NO_FEE_GETTER, campaign.fee[field]);
+    }
     for (const caller of soulZapCallers) {
       check(`campaign ${campaign.label}.callers[${caller}]`, await adapter.campaignCallers(campaign.id, caller), true);
     }

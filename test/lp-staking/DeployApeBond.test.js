@@ -52,6 +52,34 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
     world.baseEnv({ LP_APEBOND_WAIT_POLL_MS: "100", LP_APEBOND_ASSERT_POSITIONS: "", ...extra });
   const nonceOf = (address) => provider.getTransactionCount(address, "latest");
 
+  /** Runs `body` on a chain snapshot and a copy of the registry, and puts both back. */
+  async function sandboxed(body) {
+    const id = await provider.send("evm_snapshot", []);
+    const registry = fs.readFileSync(world.registryFile, "utf8");
+    try {
+      await body();
+    } finally {
+      fs.writeFileSync(world.registryFile, registry);
+      await provider.send("evm_revert", [id]);
+    }
+  }
+
+  /**
+   * Turns the adapter at `address` into one from before the fee, as the live one on C-Chain is: the
+   * selector of `campaignFees(bytes32)` in its dispatcher becomes the next number, which nobody calls,
+   * so the getter reverts and everything else answers as before.
+   */
+  async function removeFeeGetter(address) {
+    const selector = ethers.id("campaignFees(bytes32)").slice(2, 10);
+    const other = (parseInt(selector, 16) + 1).toString(16).padStart(8, "0");
+    const code = await provider.getCode(address);
+    expect(code.split(`63${selector}`).length, "the selector stands in the dispatcher once").to.equal(2);
+    await provider.send("hardhat_setCode", [address, code.replace(`63${selector}`, `63${other}`)]);
+  }
+
+  /** The registry entry of the campaign the suites configure. */
+  const recordedCampaign = () => world.entry("ApeBondPositionAdapter").campaigns.find((c) => c.id === CAMPAIGN_ID);
+
   before(async function () {
     world = await startWorld("lp-deploy-apebond");
     ({ w, provider } = world);
@@ -748,6 +776,60 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
       expect(await nonceOf(w.deployer.address)).to.equal(nonce);
     });
 
+    const verifyCampaign = () =>
+      world.run(
+        "deploy-apebond.js",
+        apebondEnv({ LP_APEBOND_MODE: "verify", LP_APEBOND_SOULZAP_CALLERS: w.soulZapCaller.address, ...CAMPAIGN })
+      );
+
+    it("FAILS by name, with a campaign, on an adapter from before the fee", async function () {
+      await sandboxed(async () => {
+        await removeFeeGetter(adapterAddr);
+        const result = await verifyCampaign();
+        expect(result.code).to.not.equal(0);
+        for (const label of [
+          "campaign deploy-suite-campaign.feeBps",
+          "campaign deploy-suite-campaign.feeReceiver",
+          `(d) campaignFees(${CAMPAIGN_ID}).feeBps (live vs record)`,
+        ]) {
+          expect(result.stdout).to.include(`FAIL  ${label}: no campaignFees() on this adapter (expected `);
+        }
+        // Every other check still ran, and the run ends with the list of what failed.
+        expect(result.stdout).to.include("OK    campaign deploy-suite-campaign.callers[");
+        expect(result.stderr + result.stdout).to.match(/The verification failed for: .*deploy-suite-campaign\.feeBps/);
+        expect(result.stderr + result.stdout).to.not.match(/execution reverted|CALL_EXCEPTION/);
+      });
+    });
+
+    it("records the fee the adapter HOLDS, not the one this run names", async function () {
+      await sandboxed(async () => {
+        const activate = () =>
+          world.run(
+            "deploy-apebond.js",
+            apebondEnv({
+              LP_APEBOND_SOULZAP_CALLERS: w.soulZapCaller.address,
+              ...CAMPAIGN,
+              LP_APEBOND_FEE_BPS: "250",
+              LP_APEBOND_FEE_RECEIVER: w.carol.address,
+            })
+          );
+        // The adapter is the timelock's: this run cannot change the receiver, it only warns.
+        const other = await activate();
+        expect(other.code).to.not.equal(0);
+        expect(other.stdout).to.include("WARN  this configuration is NOT on the adapter");
+        expect(recordedCampaign()).to.include({ feeBps: FEE_BPS, feeReceiver: FEE_RECEIVER });
+
+        await removeFeeGetter(adapterAddr);
+        const none = await activate();
+        expect(none.code).to.not.equal(0);
+        expect(recordedCampaign()).to.not.have.any.keys("feeBps", "feeReceiver");
+
+        // A record without the two fields is read back without them.
+        const verify = await world.runOk("deploy-apebond.js", apebondEnv({ LP_APEBOND_MODE: "verify" }));
+        expect(verify.stdout).to.include(`(d) no fee in the record of campaign ${CAMPAIGN_ID}`);
+      });
+    });
+
     it("FAILS loudly when the registry names an escrow the vault does not report to", async function () {
       // A second, perfectly valid escrow for the same vault — the kind of wrong address a
       // copy-paste puts in a registry. Nothing reverts on chain; only the check catches it.
@@ -861,6 +943,49 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
       expect(receipt.contractAddress).to.equal(newAdapter);
       expect(receipt.blockNumber).to.equal(a.block);
       expect(registry.BonusEscrow.adapter).to.equal(newAdapter);
+    });
+
+    const replaceWith = (feeReceiver) =>
+      world.run(
+        "deploy-apebond.js",
+        apebondEnv({
+          LP_APEBOND_MODE: "replace-adapter",
+          LP_APEBOND_SOULZAP_CALLERS: w.carol.address,
+          ...CAMPAIGN,
+          LP_APEBOND_FEE_RECEIVER: feeReceiver,
+        })
+      );
+
+    it("records the fee the NEW adapter holds when the last run names another one", async function () {
+      await sandboxed(async () => {
+        // The state after the batch and before the recording run (step 5 on mainnet).
+        const registry = JSON.parse(fs.readFileSync(world.registryFile, "utf8"));
+        const chain = registry[String(CHAIN_ID)];
+        chain.ApeBondPositionAdapter = { ...chain.ApeBondPositionAdapter, address: oldAdapter, pendingAdapter: newAdapter };
+        fs.writeFileSync(world.registryFile, JSON.stringify(registry, null, 2) + "\n");
+
+        const result = await replaceWith(w.alice.address);
+        expect(result.code).to.not.equal(0);
+        expect(result.stdout).to.include("campaign deploy-suite-campaign.feeReceiver");
+        expect(world.entry("ApeBondPositionAdapter").address).to.equal(newAdapter);
+        expect(recordedCampaign()).to.include({ feeBps: FEE_BPS, feeReceiver: FEE_RECEIVER });
+      });
+    });
+
+    it("refuses an adapter as the fee receiver: the recorded one before anything is sent, the new one at its wiring", async function () {
+      await sandboxed(async () => {
+        const nonce = await nonceOf(w.deployer.address);
+        const recorded = await replaceWith(newAdapter);
+        expect(recorded.code).to.not.equal(0);
+        expect(recorded.stderr + recorded.stdout).to.match(/LP_APEBOND_FEE_RECEIVER 0x[0-9a-fA-F]{40} is the adapter itself/);
+        expect(await nonceOf(w.deployer.address), "nothing was sent").to.equal(nonce);
+
+        const next = ethers.getCreateAddress({ from: w.deployer.address, nonce });
+        const own = await replaceWith(next);
+        expect(own.code).to.not.equal(0);
+        expect(own.stderr + own.stdout).to.include(`LP_APEBOND_FEE_RECEIVER ${next} is the adapter itself`);
+        expect(await nonceOf(w.deployer.address), "the deployment only, no wiring").to.equal(nonce + 1);
+      });
     });
 
     it("resumes an interrupted replacement through pendingAdapter, without a second deploy", async function () {
