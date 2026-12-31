@@ -399,6 +399,8 @@ describe("ApeBond activated on a live, mainnet-shaped stack (lane-1 vault)", fun
           )
       );
       const stray = await nfpm.lastMintedId();
+      // Its fee first, so the refusal is the vault's and not the fee check's.
+      await chain.send(world.usdc.connect(w.deployer).transfer(oldAdapter, 10n ** 24n));
       const { args } = await chain.expectCustomError(
         provider,
         caller.deposit(oldAdapter, world.nfpmAddr, stray, CAMPAIGN_ID, w.alice.address),

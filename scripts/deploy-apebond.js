@@ -78,6 +78,8 @@ const {
 //                                    `adapter.acceptOwnership()` (new adapter),
 //                                    `vault.setStakeOperator(new, true)`,
 //                                    `vault.setStakeOperator(old, false)`, `escrow.setAdapter(new)`.
+//                                    Before it sends anything it checks that the pool serves the new
+//                                    adapter's two windows (30 minutes at least).
 //                                    Nothing is migrated: the adapter holds configuration only.
 //                                    Resumable through `pendingAdapter` on the registry entry.
 //   LP_APEBOND_MODE=upgrade-vault    the plain vault upgrade, a one-call batch.
@@ -116,6 +118,10 @@ const {
 //                                least the pool's tick spacing (500)
 //   LP_APEBOND_CLIFF_SECONDS …   cliff, rate, minimum, switch: see `readCampaign` in
 //                                scripts/lib/apebond.js
+//   LP_APEBOND_FEE_BPS           the fee a deposit must bring, in basis points of the position's
+//                                value (ApeBond's 2.5 % is 250), and
+//   LP_APEBOND_FEE_RECEIVER      who receives it: BOTH REQUIRED with a campaign. A campaign without
+//                                a fee setting is refused before anything is sent
 //   LP_LOG_FROM_BLOCK            verify: first block of the adapter's event scan (its recorded
 //                                deployment block)
 //   LP_LOG_CHUNK_BLOCKS          verify: event-scan chunk, at most 10,000 (the chain's, scripts/lib/logs.js)
@@ -134,6 +140,7 @@ const {
 //
 //     LP_APEBOND_SOULZAP_CALLERS=0xRouter LP_APEBOND_CAMPAIGN_ID=campaign-1 \
 //       LP_APEBOND_DOWN_PCT=50 LP_APEBOND_UP_PCT=100 LP_APEBOND_CLIFF_SECONDS=300 LP_APEBOND_BONUS_BPS=1000 \
+//       LP_APEBOND_FEE_BPS=250 LP_APEBOND_FEE_RECEIVER=0xApeBondFee \
 //       npx hardhat run scripts/deploy-apebond.js --network sepolia
 
 const VAULT_KIND = "LPStakingVault";
@@ -456,6 +463,16 @@ async function main() {
     Boolean(adapterEntry && (await hasCode(adapterEntry.address)));
   if (mode === "activate" && !pairLive) {
     await requireVaultPoolServes(vaultAddress, apebond.ESCROW_VALUATION_WINDOW, `${ESCROW_KIND}'s constructor`);
+  }
+
+  // A replacement is a new adapter against the live escrow: its constructor asks the pool for both of
+  // its windows. Not for a resumed one, which is deployed already.
+  if (mode === "replace-adapter" && !(adapterEntry && adapterEntry.pendingAdapter)) {
+    await requireVaultPoolServes(
+      vaultAddress,
+      Math.max(valuationWindow, apebond.ADAPTER_SHARE_WINDOW),
+      `${ADAPTER_KIND}'s constructor`
+    );
   }
 
   let newImplementation = before.implementation;
@@ -797,6 +814,12 @@ async function printAdapterConfig(adapterAddress, { campaignIds, callers }) {
         `    enabled ${c.enabled}, downTicks ${c.downTicks}, upTicks ${c.upTicks}, toleranceTicks ${c.toleranceTicks}, ` +
         `bonusCliffSeconds ${c.bonusCliffSeconds}, bonusBps ${c.bonusBps}, minBonusAmount ${c.minBonusAmount}`
     );
+    const fee = await adapter.campaignFees(id).catch(() => null);
+    console.log(
+      fee === null
+        ? "    WARN  no campaignFees(): an adapter from before the fee. It asks no deposit for ApeBond's fee"
+        : `    ${fee.feeBps === 0n ? "WARN  " : ""}fee ${fee.feeBps} bps to ${fee.feeReceiver}`
+    );
     for (const router of routers) {
       console.log(`    campaignCallers(${id}, ${router}): ${await adapter.campaignCallers(id, router)}`);
     }
@@ -812,6 +835,7 @@ const ADAPTER_CONFIG_EVENTS = [
   "CampaignCallerSet",
   "CampaignSet",
   "CampaignEnabledSet",
+  "CampaignFeeSet",
   "GuardianSet",
   "ValuationWindowSet",
 ];
@@ -874,8 +898,8 @@ function after(a, b) {
  *   (b) a `SoulZapCallerSet` / `CampaignCallerSet` with `allowed = true` names a caller outside
  *       the expected router(s);
  *   (c) a `CampaignSet` names a campaign id outside the expected ids;
- *   (d) the live `valuationWindow()`, `guardian()` or any field of `campaigns(id)` differs from
- *       the deployment record.
+ *   (d) the live `valuationWindow()`, `guardian()`, any field of `campaigns(id)` or its fee differs
+ *       from the deployment record.
  */
 async function checkAdapterHistory(check, { adapterAddress, timelockAddress, record }) {
   const artifact = await hre.artifacts.readArtifact(ADAPTER_KIND);
@@ -964,6 +988,14 @@ async function checkAdapterHistory(check, { adapterAddress, timelockAddress, rec
     const live = await adapter.campaigns(c.id);
     for (const field of ["enabled", "downTicks", "upTicks", "toleranceTicks", "bonusCliffSeconds", "bonusBps", "minBonusAmount"]) {
       check(`(d) campaigns(${c.id}).${field} (live vs record)`, live[field], c[field]);
+    }
+    if (c.feeBps === undefined) {
+      console.log(`  (d) no fee in the record of campaign ${c.id} (an adapter from before the fee): not compared`);
+      continue;
+    }
+    const fee = await adapter.campaignFees(c.id);
+    for (const field of ["feeBps", "feeReceiver"]) {
+      check(`(d) campaignFees(${c.id}).${field} (live vs record)`, fee[field], c[field]);
     }
   }
 }

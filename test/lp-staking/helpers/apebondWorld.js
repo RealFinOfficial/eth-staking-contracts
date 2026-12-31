@@ -37,8 +37,13 @@ const TWAP_WINDOW = 300;
  * A campaign every suite can configure: the scripts' DEFAULT band (no band variable set: -50 % and
  * +100 % around the $ASSET price at each purchase, 6932 ticks each way, a 500-tick tolerance — so
  * [-6960, 6960] at the pool's tick 0), 10 %, 1 ASSET, and the test stacks' 300 s cliff floor
- * (audit C-14; the scripts' default is one day). `band` adds band variables verbatim.
+ * (audit C-14; the scripts' default is one day). `band` adds band variables verbatim. The fee is
+ * ApeBond's 2.5 %, paid to an address nothing else in these suites uses: the scripts refuse a
+ * campaign without a fee setting.
  */
+const FEE_BPS = 250;
+const FEE_RECEIVER = ethers.getAddress("0x000000000000000000000000000000000000fee1");
+
 function campaignEnv({
   id = "apebond.suite.campaign",
   cliffSeconds = 600,
@@ -54,6 +59,8 @@ function campaignEnv({
     LP_APEBOND_MIN_CLIFF_SECONDS: String(minCliffSeconds),
     LP_APEBOND_BONUS_BPS: String(bps),
     LP_APEBOND_MIN_BONUS: minBonus,
+    LP_APEBOND_FEE_BPS: String(FEE_BPS),
+    LP_APEBOND_FEE_RECEIVER: FEE_RECEIVER,
   };
 }
 
@@ -213,4 +220,4 @@ async function withTimePump(provider, fn) {
   }
 }
 
-module.exports = { CHAIN_ID, FEE, TWAP_WINDOW, campaignEnv, startWorld, withTimePump };
+module.exports = { CHAIN_ID, FEE, FEE_BPS, FEE_RECEIVER, TWAP_WINDOW, campaignEnv, startWorld, withTimePump };

@@ -20,6 +20,7 @@ const { deployContract, deployProxyPair } = require("./proxies");
 //      one day on mainnet) and the window whose mean tick values every bonus (audit L-02; default
 //      1800 s, bounded 300..3600 s, and the pool must already serve it);
 //   3. wiring while the deployer still owns the adapter: `setSoulZapCaller` per caller,
+//      `setCampaignFee` (always BEFORE the campaign, so no campaign ever stands without its fee),
 //      `setCampaign`, `setCampaignCaller` per caller — then `transferOwnership(timelock)`.
 //      The adapter is `Ownable2Step` (audit L-03), so that call only NOMINATES the timelock:
 //      the adapter is then in a THIRD state, `owner() == deployer` and `pendingOwner() ==
@@ -69,6 +70,11 @@ const MAX_VALUATION_WINDOW = 3600;
  * slots and 1,800 s of history), whatever LP_APEBOND_VALUATION_WINDOW says.
  */
 const ESCROW_VALUATION_WINDOW = 1800;
+/**
+ * `ApeBondPositionAdapter.SHARE_WINDOW`: the adapter judges the 40 % share of a purchase at the pool's
+ * 30-minute mean, a constant too, and its constructor refuses a pool that cannot serve it.
+ */
+const ADAPTER_SHARE_WINDOW = 1800;
 
 /** The adapter's cliff floor when LP_APEBOND_MIN_CLIFF_SECONDS is unset: one day. */
 const DEFAULT_MIN_CLIFF_SECONDS = 86_400n;
@@ -110,6 +116,7 @@ const ADAPTER_ABI = [
   "function soulZapCallers(address caller) view returns (bool)",
   "function campaignCallers(bytes32 campaignId, address caller) view returns (bool)",
   "function campaigns(bytes32 campaignId) view returns (bool enabled, int24 downTicks, int24 upTicks, int24 toleranceTicks, uint64 bonusCliffSeconds, uint16 bonusBps, uint256 minBonusAmount)",
+  "function campaignFees(bytes32 campaignId) view returns (uint16 feeBps, address feeReceiver)",
   "function campaignRange(bytes32 campaignId) view returns (int24 tickLower, int24 tickUpper, int24 currentTick)",
   "function minCliffSeconds() view returns (uint64)",
   "function valuationWindow() view returns (uint32)",
@@ -359,6 +366,12 @@ function campaignIdFrom(raw) {
  *   LP_APEBOND_MIN_BONUS          whole bonus tokens (decimals allowed); below it a purchase is
  *                                 staked without a bonus (0)
  *   LP_APEBOND_CAMPAIGN_ENABLED   1 to accept deposits at once, 0 to configure it switched off (1)
+ *   LP_APEBOND_FEE_BPS            the fee every deposit must bring, in basis points of the position's
+ *                                 value, 1..10,000 (required; ApeBond's 2.5 % is 250)
+ *   LP_APEBOND_FEE_RECEIVER       who the adapter forwards it to (required)
+ *
+ * A campaign without a fee setting is REFUSED (krumbgf's request of 29 Dec 2026): the adapter would ask
+ * for none, and a position that went round ApeBond's page would get the bonus without ApeBond's fee.
  *
  * @param {{tickSpacing: number, bonusDecimals: number}} pool
  * @param {bigint} minCliffSeconds the adapter's cliff floor, from {@link readMinCliff}
@@ -399,11 +412,28 @@ function readCampaign({ tickSpacing, bonusDecimals }, minCliffSeconds) {
   }
   const enabled = enabledRaw === undefined || enabledRaw.trim() === "" || enabledRaw.trim() === "1";
 
+  const label = rawId.trim();
   return {
     id,
-    label: rawId.trim(),
+    label,
+    fee: readCampaignFee(label),
     config: { enabled, downTicks, upTicks, toleranceTicks, bonusCliffSeconds, bonusBps, minBonusAmount },
   };
+}
+
+/** LP_APEBOND_FEE_BPS and LP_APEBOND_FEE_RECEIVER, both required: see {@link readCampaign}. */
+function readCampaignFee(label) {
+  const unset = (name) => (process.env[name] || "").trim() === "";
+  if (unset("LP_APEBOND_FEE_BPS") || unset("LP_APEBOND_FEE_RECEIVER")) {
+    throw new Error(
+      `The campaign ${label} has no fee setting: set LP_APEBOND_FEE_BPS and LP_APEBOND_FEE_RECEIVER. Without ` +
+        `them the adapter asks for no fee, and a position could get the bonus without ApeBond's fee`
+    );
+  }
+  const feeBps = Number(readInteger("LP_APEBOND_FEE_BPS", { min: 1, max: MAX_BPS }));
+  const feeReceiver = readAddress("LP_APEBOND_FEE_RECEIVER");
+  if (feeReceiver === hre.ethers.ZeroAddress) throw new Error("LP_APEBOND_FEE_RECEIVER is the zero address");
+  return { feeBps, feeReceiver };
 }
 
 /**
@@ -424,6 +454,8 @@ function campaignRecord(campaign, callers) {
     bonusCliffSeconds: c.bonusCliffSeconds.toString(),
     bonusBps: Number(c.bonusBps),
     minBonusAmount: c.minBonusAmount.toString(),
+    feeBps: campaign.fee.feeBps,
+    feeReceiver: campaign.fee.feeReceiver,
     callers,
   };
 }
@@ -547,6 +579,16 @@ async function wireAdapter({ chainId, deployer, adapterAddress, timelockAddress,
       await pools.send(`Allowlisting SoulZap caller ${caller}`, deployer, (o) => adapter.setSoulZapCaller(caller, true, o));
     }
     if (campaign) {
+      // The fee first: a campaign must never stand on the adapter without one.
+      const { feeBps, feeReceiver } = campaign.fee;
+      const currentFee = await adapter.campaignFees(campaign.id);
+      if (Number(currentFee.feeBps) === feeBps && sameValue(currentFee.feeReceiver, feeReceiver)) {
+        console.log(`The fee of campaign ${campaign.id} is already set as asked — skipped.`);
+      } else {
+        await pools.send(`Setting the fee of campaign ${campaign.label}: ${feeBps} bps to ${feeReceiver}`, deployer, (o) =>
+          adapter.setCampaignFee(campaign.id, feeBps, feeReceiver, o)
+        );
+      }
       const current = await adapter.campaigns(campaign.id);
       const wanted = campaign.config;
       const same =
@@ -585,6 +627,12 @@ async function wireAdapter({ chainId, deployer, adapterAddress, timelockAddress,
     const missing = [];
     for (const caller of soulZapCallers) if (!(await adapter.soulZapCallers(caller))) missing.push(`setSoulZapCaller(${caller}, true)`);
     if (campaign) {
+      const { feeBps, feeReceiver } = campaign.fee;
+      // An adapter from before the fee does not answer: there its setting is missing for good.
+      const currentFee = await adapter.campaignFees(campaign.id).catch(() => ({ feeBps: 0n, feeReceiver: "" }));
+      if (Number(currentFee.feeBps) !== feeBps || !sameValue(currentFee.feeReceiver, feeReceiver)) {
+        missing.push(`setCampaignFee(${campaign.id}, ${feeBps}, ${feeReceiver})`);
+      }
       const current = await adapter.campaigns(campaign.id);
       if (!(current.downTicks > 0n && current.upTicks > 0n)) missing.push(`setCampaign(${campaign.id}, …)`);
       for (const caller of soulZapCallers) {
@@ -738,6 +786,9 @@ async function checkRoute(check, { vaultAddress, escrowAddress, adapterAddress, 
     check(`campaign ${campaign.label}.bonusCliffSeconds`, c.bonusCliffSeconds, w.bonusCliffSeconds);
     check(`campaign ${campaign.label}.bonusBps`, c.bonusBps, w.bonusBps);
     check(`campaign ${campaign.label}.minBonusAmount`, c.minBonusAmount, w.minBonusAmount);
+    const fee = await adapter.campaignFees(campaign.id);
+    check(`campaign ${campaign.label}.feeBps`, fee.feeBps, campaign.fee.feeBps);
+    check(`campaign ${campaign.label}.feeReceiver`, fee.feeReceiver, campaign.fee.feeReceiver);
     for (const caller of soulZapCallers) {
       check(`campaign ${campaign.label}.callers[${caller}]`, await adapter.campaignCallers(campaign.id, caller), true);
     }
@@ -755,6 +806,7 @@ function describeCampaign(campaign, facts) {
     `tolerance ${c.toleranceTicks} ticks per edge (spacing ${facts.tickSpacing}), ` +
     `cliff ${c.bonusCliffSeconds}s, rate ${c.bonusBps} bps, minimum ` +
     `${hre.ethers.formatUnits(c.minBonusAmount, facts.bonusDecimals)} ${facts.bonusSymbol}, ` +
+    `fee ${campaign.fee.feeBps} bps to ${campaign.fee.feeReceiver}, ` +
     `${c.enabled ? "enabled" : "switched OFF"}`
   );
 }
@@ -772,6 +824,7 @@ module.exports = {
   readMinCliff,
   readValuationWindow,
   ESCROW_VALUATION_WINDOW,
+  ADAPTER_SHARE_WINDOW,
   readAddress,
   readAddressList,
   readCampaign,

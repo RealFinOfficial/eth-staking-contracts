@@ -636,6 +636,7 @@ describe("lp-timelock.js — batches", function () {
         setCampaign: ["ApeBondPositionAdapter"],
         setCampaignEnabled: ["ApeBondPositionAdapter"],
         setCampaignCaller: ["ApeBondPositionAdapter"],
+        setCampaignFee: ["ApeBondPositionAdapter"],
         setSoulZapCaller: ["ApeBondPositionAdapter"],
       };
       for (const [fn, kinds] of Object.entries(legal)) {
@@ -665,6 +666,73 @@ describe("lp-timelock.js — batches", function () {
       ).to.throw(
         /setCampaign is not a function of BonusEscrow — it is legal on ApeBondPositionAdapter/
       );
+    });
+
+    /**
+     * krumbgf's request of 29 Dec 2026: a campaign for which `setCampaignFee` was never sent has no
+     * fee, and gap 1 is open for it. The timelock script refuses to schedule or execute anything
+     * that would leave a campaign switched on without one, read from the chain and from the batch.
+     */
+    it("refuses to leave a campaign switched on without a fee setting", async function () {
+      const Adapter = await ethers.getContractFactory("ApeBondPositionAdapter");
+      const Escrow = await ethers.getContractFactory("BonusEscrow");
+      const escrow = await upgrades.deployProxy(Escrow, [timelockAddr, ethers.ZeroAddress], {
+        kind: "uups",
+        constructorArgs: [token0Addr, vaultAddr],
+        unsafeAllow: UUPS_UNSAFE_ALLOW,
+      });
+      const a = await Adapter.deploy(nfpmAddr, vaultAddr, await escrow.getAddress(), deployer.address, guardian.address, 300, 1800);
+      const target = await a.getAddress();
+      const on = { target, fn: "setCampaign", args: [CAMPAIGN, asArray({ ...CONFIG, enabled: true })] };
+      const off = { target, fn: "setCampaign", args: [CAMPAIGN, asArray(CONFIG)] };
+      const enable = { target, fn: "setCampaignEnabled", args: [CAMPAIGN, "true"] };
+      const disable = { target, fn: "setCampaignEnabled", args: [CAMPAIGN, "false"] };
+      const fee = { target, fn: "setCampaignFee", args: [CAMPAIGN, "250", other.address] };
+      const noFee = { target, fn: "setCampaignFee", args: [CAMPAIGN, "0", ethers.ZeroAddress] };
+      const check = (...ops) =>
+        lpTimelock.refuseCampaignsWithoutFee(ethers.provider, lpTimelock.buildBatch(ops).calls);
+      const refused = async (...ops) => {
+        let message = "";
+        await check(...ops).catch((error) => (message = error.message));
+        expect(message).to.match(/would be switched on without a fee setting/);
+        expect(message).to.include(CAMPAIGN);
+      };
+
+      // Nothing on the adapter yet.
+      await refused(on);
+      await refused(on, noFee);
+      await check(off);
+      await check(fee, on);
+      await check(on, fee); // one operation, so the order inside it opens nothing
+      await check(on, disable);
+
+      // Configured and switched off, still without a fee.
+      await a.setCampaign(CAMPAIGN, asArray(CONFIG));
+      await refused(enable);
+      await check(fee, enable);
+
+      // With its fee on chain: enabling passes, taking the fee away from a live campaign does not.
+      await a.setCampaignFee(CAMPAIGN, 250, other.address);
+      await check(enable);
+      await a.setCampaignEnabled(CAMPAIGN, true);
+      await refused(noFee);
+      await check(noFee, disable);
+
+      // An adapter from before the fee has no fee setting at all: switching on is refused, off is not.
+      const Old = await ethers.getContractFactory("MockPositionManager"); // answers no campaignFees()
+      const old = await (await Old.deploy()).getAddress();
+      await refused({ ...enable, target: old });
+      await check({ ...disable, target: old });
+
+      // An endpoint that does not answer is no answer: the run stops instead of assuming "off".
+      const dead = { ...ethers.provider, call: async () => Promise.reject(new Error("endpoint down")) };
+      dead.getCode = async () => "0x60";
+      dead.resolveName = async (name) => name;
+      let message = "";
+      await lpTimelock
+        .refuseCampaignsWithoutFee(dead, lpTimelock.buildBatch([noFee]).calls)
+        .catch((error) => (message = error.message));
+      expect(message).to.include("endpoint down");
     });
 
     it("round-trips a batch through the file shape the deploy scripts write", function () {

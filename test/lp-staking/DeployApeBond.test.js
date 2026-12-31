@@ -7,7 +7,7 @@ const ethers = require("ethers");
 const runner = require("./helpers/scripts");
 const lpTimelock = require("../../scripts/lp-timelock");
 const apebond = require("../../scripts/lib/apebond");
-const { CHAIN_ID, campaignEnv, startWorld, withTimePump } = require("./helpers/apebondWorld");
+const { CHAIN_ID, FEE_BPS, FEE_RECEIVER, campaignEnv, startWorld, withTimePump } = require("./helpers/apebondWorld");
 
 /**
  * The two scripts that deploy the ApeBond route, run as CHILD PROCESSES against a plain spawned
@@ -96,6 +96,21 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
 
     it("refuses a rate above the whole value", async function () {
       await refused({ LP_APEBOND_BONUS_BPS: "10001" }, /LP_APEBOND_BONUS_BPS must be <= 10000/);
+    });
+
+    it("refuses a campaign that has no fee setting: without one gap 1 is open for it", async function () {
+      await refused(
+        { LP_APEBOND_FEE_BPS: "" },
+        /campaign deploy-suite-campaign has no fee setting: set LP_APEBOND_FEE_BPS and LP_APEBOND_FEE_RECEIVER/
+      );
+      await refused(
+        { LP_APEBOND_FEE_RECEIVER: "" },
+        /campaign deploy-suite-campaign has no fee setting: set LP_APEBOND_FEE_BPS and LP_APEBOND_FEE_RECEIVER/
+      );
+      await refused({ LP_APEBOND_FEE_BPS: "0" }, /LP_APEBOND_FEE_BPS must be >= 1 — got 0/);
+      await refused({ LP_APEBOND_FEE_BPS: "10001" }, /LP_APEBOND_FEE_BPS must be <= 10000 — got 10001/);
+      await refused({ LP_APEBOND_FEE_RECEIVER: ethers.ZeroAddress }, /LP_APEBOND_FEE_RECEIVER is the zero address/);
+      await refused({ LP_APEBOND_FEE_RECEIVER: "0x1234" }, /LP_APEBOND_FEE_RECEIVER is not a valid address/);
     });
 
     it("refuses a bonus token that is not one of the pool's two tokens", async function () {
@@ -213,6 +228,8 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
       "LP_APEBOND_BONUS_BPS",
       "LP_APEBOND_MIN_BONUS",
       "LP_APEBOND_CAMPAIGN_ENABLED",
+      "LP_APEBOND_FEE_BPS",
+      "LP_APEBOND_FEE_RECEIVER",
     ];
     const POOL = { tickSpacing: 60, bonusDecimals: 18 };
     let saved;
@@ -224,6 +241,8 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
         LP_APEBOND_CAMPAIGN_ID: "band-test",
         LP_APEBOND_CLIFF_SECONDS: "300",
         LP_APEBOND_BONUS_BPS: "1000",
+        LP_APEBOND_FEE_BPS: String(FEE_BPS),
+        LP_APEBOND_FEE_RECEIVER: FEE_RECEIVER,
         ...env,
       });
       return apebond.readCampaign(pool, 300n);
@@ -310,12 +329,15 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
         toleranceTicks: 500,
         downPct: "25.00",
         upPct: "50.00",
+        feeBps: FEE_BPS,
+        feeReceiver: FEE_RECEIVER,
       });
       expect(record).to.not.have.property("tickLower");
       expect(apebond.campaignTuple(campaign.config)).to.deep.equal([true, 2877, 4055, 500, 300n, 1000n, 0n]);
       const text = apebond.describeCampaign(campaign, { tickSpacing: 60, bonusDecimals: 18, bonusSymbol: "ASSET" });
       expect(text).to.include("2877 ticks below (-25.00 %) to 4055 ticks above (+50.00 %)");
       expect(text).to.include("tolerance 500 ticks per edge (spacing 60)");
+      expect(text).to.include(`fee ${FEE_BPS} bps to ${FEE_RECEIVER}`);
     });
   });
 
@@ -391,6 +413,13 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
         c.bonusBps,
         c.minBonusAmount,
       ]).to.deep.equal([true, 6932n, 6932n, 500n, 300n, 1000n, 10n ** 18n]);
+      expect([...(await adapter.campaignFees(CAMPAIGN_ID))]).to.deep.equal([BigInt(FEE_BPS), FEE_RECEIVER]);
+      expect(fresh.stdout).to.include(`OK    campaign deploy-suite-campaign.feeBps: ${FEE_BPS}`);
+      expect(fresh.stdout).to.include(`OK    campaign deploy-suite-campaign.feeReceiver: ${FEE_RECEIVER}`);
+      // The fee first, then the campaign: no moment with a campaign that asks for no fee.
+      const feeSet = (await adapter.queryFilter(adapter.filters.CampaignFeeSet()))[0];
+      const campaignSet = (await adapter.queryFilter(adapter.filters.CampaignSet()))[0];
+      expect(feeSet.blockNumber).to.be.lessThan(campaignSet.blockNumber);
       // Placed around the mock pool's tick 0 and rounded outward to the 60-tick grid.
       expect([...(await adapter.campaignRange(CAMPAIGN_ID))]).to.deep.equal([-6960n, 6960n, 0n]);
       expect(fresh.stdout).to.match(
@@ -457,6 +486,8 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
           bonusCliffSeconds: "300",
           bonusBps: 1000,
           minBonusAmount: (10n ** 18n).toString(),
+          feeBps: FEE_BPS,
+          feeReceiver: FEE_RECEIVER,
           callers: [w.soulZapCaller.address, w.signer2.address],
         },
       ]);
@@ -492,6 +523,7 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
       expect(result.stdout).to.include("valuationWindow():              1800");
       expect(result.stdout).to.include(`soulZapCallers(${w.soulZapCaller.address}): true`);
       expect(result.stdout).to.include(`campaigns(${CAMPAIGN_ID}):`);
+      expect(result.stdout).to.include(`fee ${FEE_BPS} bps to ${FEE_RECEIVER}`);
       expect(result.stdout).to.include(`campaignCallers(${CAMPAIGN_ID}, ${w.soulZapCaller.address}): true`);
       expect(result.stdout).to.include(
         `OK    ApeBondPositionAdapter.pendingOwner (the activation batch opens with acceptOwnership): ${timelockAddr}`
@@ -514,6 +546,8 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
       expect(result.stdout).to.match(/OK {4}\(b\) callers allowed outside the expected router\(s\) .*: 0/);
       expect(result.stdout).to.match(/OK {4}\(c\) campaigns configured outside the expected ids: 0/);
       expect(result.stdout).to.include("OK    (d) ApeBondPositionAdapter.valuationWindow (live vs record): 1800");
+      expect(result.stdout).to.match(new RegExp(`CampaignFeeSet\\(campaignId=${CAMPAIGN_ID}, feeBps=${FEE_BPS}, feeReceiver=${FEE_RECEIVER}\\)`));
+      expect(result.stdout).to.include(`OK    (d) campaignFees(${CAMPAIGN_ID}).feeReceiver (live vs record): ${FEE_RECEIVER}`);
     });
 
     /** Runs `body` on a chain snapshot and reverts it, so the pair stays as the later tests need it. */
@@ -536,6 +570,18 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
         expect(result.stdout).to.match(/FAIL {2}\(a\) configuration events after the nomination of the timelock \(block \d+\): 1 \(expected 0\)/);
         expect(result.stdout).to.match(/OK {4}\(b\) callers allowed/);
         expect(result.stderr + result.stdout).to.match(/The pre-execute verification failed for: \(a\)/);
+      });
+    });
+
+    it("FAILS (a) and (d) on a fee receiver the deployer key changed after the nomination", async function () {
+      await onSnapshot(async () => {
+        await (await adapter.connect(w.deployer).setCampaignFee(CAMPAIGN_ID, FEE_BPS, w.carol.address)).wait();
+        const result = await world.run("deploy-apebond.js", apebondEnv({ LP_APEBOND_MODE: "verify" }));
+        expect(result.code).to.not.equal(0);
+        expect(result.stdout).to.match(/\(a\) CampaignFeeSet at block \d+ came after the nomination at block \d+/);
+        expect(result.stdout).to.include(
+          `FAIL  (d) campaignFees(${CAMPAIGN_ID}).feeReceiver (live vs record): ${w.carol.address} (expected ${FEE_RECEIVER})`
+        );
       });
     });
 
@@ -730,9 +776,25 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
   // ─────────────────────────────────────────────────────────────
   describe("deploy-apebond.js replace-adapter", function () {
     let oldAdapter, newAdapter, run;
+    let refusals;
 
     before(async function () {
       oldAdapter = adapterAddr;
+      // First the two refusals, before anything is sent: no fee setting, and a pool that cannot serve
+      // the 30-minute mean the new adapter's constructor asks for.
+      const nonce = await nonceOf(w.deployer.address);
+      const replaceEnv = (extra) =>
+        apebondEnv({
+          LP_APEBOND_MODE: "replace-adapter",
+          LP_APEBOND_SOULZAP_CALLERS: w.carol.address,
+          ...CAMPAIGN,
+          ...extra,
+        });
+      const noFee = await world.run("deploy-apebond.js", replaceEnv({ LP_APEBOND_FEE_BPS: "" }));
+      await (await world.pool.setObservationCardinality(1800)).wait();
+      const shortPool = await world.run("deploy-apebond.js", replaceEnv({ LP_APEBOND_VALUATION_WINDOW: "300" }));
+      await (await world.pool.setObservationCardinality(65535)).wait();
+      refusals = { noFee, shortPool, sent: (await nonceOf(w.deployer.address)) - nonce - 2 };
       run = await withTimePump(provider, () =>
         world.runOk(
           "deploy-apebond.js",
@@ -746,6 +808,16 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
       newAdapter = world.entry("ApeBondPositionAdapter").address;
     });
 
+    it("refused a campaign without a fee, and a pool without 30 minutes, before sending anything", function () {
+      expect(refusals.noFee.code).to.not.equal(0);
+      expect(refusals.noFee.stderr + refusals.noFee.stdout).to.match(/campaign deploy-suite-campaign has no fee setting/);
+      expect(refusals.shortPool.code).to.not.equal(0);
+      expect(refusals.shortPool.stderr + refusals.shortPool.stdout).to.match(
+        /1800s window needs at least 1801.*ApeBondPositionAdapter's constructor would revert CardinalityTooLow/s
+      );
+      expect(refusals.sent, "only this test's own two pool settings were sent").to.equal(0);
+    });
+
     it("deployed a new adapter against the SAME escrow and configured it", async function () {
       expect(newAdapter).to.not.equal(oldAdapter);
       const a = await world.contractAt("ApeBondPositionAdapter", newAdapter);
@@ -755,6 +827,7 @@ describe("deploy-lp-staking.js (LP_APEBOND_ENABLED=1) and deploy-apebond.js", fu
       expect(await a.soulZapCallers(w.carol.address)).to.equal(true);
       expect(await a.campaignCallers(CAMPAIGN_ID, w.carol.address)).to.equal(true);
       expect((await a.campaigns(CAMPAIGN_ID)).bonusBps).to.equal(1000n);
+      expect([...(await a.campaignFees(CAMPAIGN_ID))]).to.deep.equal([BigInt(FEE_BPS), FEE_RECEIVER]);
     });
 
     it("swapped the rights in ONE batch: accept, new on, old off, escrow re-pointed — in that order", async function () {

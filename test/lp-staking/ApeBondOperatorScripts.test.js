@@ -7,7 +7,7 @@ const ethers = require("ethers");
 const chain = require("./helpers/chain");
 const runner = require("./helpers/scripts");
 const PV = require("./helpers/positionValue");
-const { CHAIN_ID, campaignEnv, startWorld } = require("./helpers/apebondWorld");
+const { CHAIN_ID, FEE_BPS, FEE_RECEIVER, campaignEnv, startWorld } = require("./helpers/apebondWorld");
 
 /**
  * The two operator scripts that follow the ApeBond activation, run as CHILD PROCESSES against a
@@ -172,6 +172,10 @@ describe("the ApeBond operator scripts — funding and the test-stack rehearsal"
       expect(purchase.kind).to.equal("deposit");
       expect(purchase.beneficiary).to.equal(w.alice.address);
       expect(result.stdout).to.include("Minting on [-6840, 7080] (pool tick 120)");
+      // The campaign's fee went through the adapter: all of it to the receiver, nothing left behind.
+      expect(result.stdout).to.match(/Sending the campaign's fee to the adapter: \d/);
+      expect(await world.usdc.balanceOf(FEE_RECEIVER)).to.be.greaterThan(0n);
+      expect(await world.usdc.balanceOf(adapterAddr)).to.equal(0n);
 
       const tokenId = BigInt(purchase.tokenId);
       const position = await nfpm.positions(tokenId);
@@ -291,6 +295,12 @@ describe("the ApeBond operator scripts — funding and the test-stack rehearsal"
         })
       );
       const id0 = await nfpm.lastMintedId();
+      // The campaign's fee, by hand too: 2.5 % of the position's value in USDC. Spot and mean are one tick.
+      const p0 = await nfpm.positions(id0);
+      const { twapTick: feeTick } = await vault.previewTwap();
+      const feeSide = !(await escrow.bonusIsToken0());
+      const value = PV.valueAt(p0.liquidity, Number(p0.tickLower), Number(p0.tickUpper), Number(feeTick), feeSide);
+      await chain.send(world.usdc.connect(w.deployer).transfer(adapterAddr, (value * BigInt(FEE_BPS)) / 10_000n));
       await chain.send(caller.deposit(adapterAddr, world.nfpmAddr, id0, campaignId, w.alice.address));
       const [, bonus0] = await escrow.reservationOf(id0);
       expect(bonus0).to.equal(await expectedBonus(id0));

@@ -296,12 +296,18 @@ With the flag, after the zapper, `deploy-lp-staking.js` adds (B.3 decision docum
    | `LP_APEBOND_UP_PCT` | how far above it the band ends, in percent (above 0); `upTicks = round(ln(1 + pct/100) / ln(1.0001))` | 100 (6932 ticks) |
    | `LP_APEBOND_DOWN_TICKS` / `LP_APEBOND_UP_TICKS` | the offset in ticks, overriding its percentage | unset |
    | `LP_APEBOND_TOLERANCE_TICKS` | the accepted distance of each NFT edge from the band's edge, in ticks; at least the pool's tick spacing | 500 |
+   | `LP_APEBOND_FEE_BPS` | the fee every deposit must bring, in basis points of the position's value, 1 to 10,000 (ApeBond's 2.5 % is 250) | none, REQUIRED with a campaign |
+   | `LP_APEBOND_FEE_RECEIVER` | the address the adapter forwards the fee to | none, REQUIRED with a campaign |
+
+   A campaign without a fee setting is refused before anything is sent: the adapter would ask for no fee,
+   and a position that went round ApeBond's page would get the bonus without ApeBond's fee. The run sends
+   `setCampaignFee` before `setCampaign`, so no campaign ever stands without its fee.
 
    The run refuses, before sending anything, what `setCampaign` would refuse: an offset at or
    below zero, a tolerance below the tick spacing, or `downTicks + upTicks` of 1,774,544 or more
    (Uniswap's whole tick range). "Down" always means a lower $ASSET price: when $ASSET is the
    pool's token1 the adapter puts it on the upper tick side. The registry records `downTicks`,
-   `upTicks`, `toleranceTicks` and, for the reader, `downPct` / `upPct`.
+   `upTicks`, `toleranceTicks`, `feeBps`, `feeReceiver` and, for the reader, `downPct` / `upPct`.
 9. The link — ONE timelock batch, PRINTED and FILED (`apebond-link-batch.json` beside the
    registry), not sent, because every proxy is born owned by the timelock:
 
@@ -328,6 +334,54 @@ handed over, then one batch `setStakeOperator(new, true)`, `setStakeOperator(old
 `escrow.setAdapter(new)`. `LP_APEBOND_MODE=verify` re-runs the link checks read-only at any time —
 a wrong link fails OPEN (exits would keep their bonus), so run it after any owner-tier change
 touching the route.
+
+#### Replacing the adapter with the final one (the fee and the 40 % rule, 31 Dec 2026)
+
+ApeBond's route changes two values at the same moment as the batch executes: its fee step pays the new
+adapter, and its forward step calls the new adapter. Before the batch only the old route works, after it only
+the new one; a purchase on the wrong side reverts as a whole. Before the first transaction the run checks
+the pool for both windows of the new adapter (1,801 current slots, 1,800 s of history) and refuses a
+campaign without a fee setting.
+
+Fuji (chain 43113; the timelock's delay is 300 s). The deploying key
+(`0x5576bD37419dadAab305cca998E16BcD73318A35`, which needs test AVAX: it held none on 31 Dec 2026) holds the
+timelock's proposer and executor roles there, so ONE run deploys, configures, nominates, schedules, waits and executes:
+
+```bash
+LP_APEBOND_MODE=replace-adapter \
+  LP_APEBOND_SOULZAP_CALLERS=0x6B9B8255CEa3B493d68EBE61902E3fA130949F21,0xD18469Ef8E5630263dC36AAe7CE502700cBa06d4 \
+  LP_APEBOND_CAMPAIGN_ID=apebond-fuji-1 LP_APEBOND_DOWN_PCT=50 LP_APEBOND_UP_PCT=100 \
+  LP_APEBOND_TOLERANCE_TICKS=500 LP_APEBOND_MIN_CLIFF_SECONDS=300 LP_APEBOND_CLIFF_SECONDS=300 \
+  LP_APEBOND_BONUS_BPS=1000 LP_APEBOND_MIN_BONUS=1 \
+  LP_APEBOND_FEE_BPS=250 LP_APEBOND_FEE_RECEIVER=<ApeBond's fee address on Fuji> \
+  npx hardhat run scripts/deploy-apebond.js --network avalanche-fuji
+LP_APEBOND_MODE=verify npx hardhat run scripts/deploy-apebond.js --network avalanche-fuji
+```
+
+C-Chain (chain 43114; the delay is 3,600 s). The deployer key deploys, configures and nominates; the
+timelock's Safe (`0x7AFC42481f54B6053416E4A54A867f27c3385381`, proposer and executor) schedules and executes:
+
+```bash
+# the campaign of today, the same in all three runs below
+export LP_APEBOND_SOULZAP_CALLERS=0xD18469Ef8E5630263dC36AAe7CE502700cBa06d4 \
+  LP_APEBOND_CAMPAIGN_ID=apebond-avalanche-1 LP_APEBOND_DOWN_PCT=50 LP_APEBOND_UP_PCT=100 \
+  LP_APEBOND_TOLERANCE_TICKS=500 LP_APEBOND_MIN_CLIFF_SECONDS=86400 LP_APEBOND_CLIFF_SECONDS=7776000 \
+  LP_APEBOND_BONUS_BPS=1000 LP_APEBOND_MIN_BONUS=1 \
+  LP_APEBOND_FEE_BPS=250 LP_APEBOND_FEE_RECEIVER=0x3f5bEDD3BAEf93AA4F8aA1891967A8027b82b7F5
+# 1. the deployer: deploy, configure, nominate the timelock; prints and files the batch, sends none of it
+CONFIRM=yes LP_APEBOND_MODE=replace-adapter npx hardhat run scripts/deploy-apebond.js --network avalanche
+# 2. read-only: the new adapter's configuration, its whole event history, pendingOwner == timelock
+LP_APEBOND_MODE=verify npx hardhat run scripts/deploy-apebond.js --network avalanche
+# 3. the Safe: the scheduleBatch calldata of step 1, to the timelock, value 0
+# 4. at least 3,600 s later, at the moment agreed with ApeBond, the Safe: the executeBatch calldata
+# 5. record it (sends nothing: every call is in place) and check the live link
+CONFIRM=yes LP_APEBOND_MODE=replace-adapter npx hardhat run scripts/deploy-apebond.js --network avalanche
+LP_APEBOND_MODE=verify npx hardhat run scripts/deploy-apebond.js --network avalanche
+```
+
+Both were rehearsed on 31 Dec 2026 against local anvil forks of the two chains, with the deployer and the
+Safe impersonated (`LP_DEPLOYER_IMPERSONATE`, chain 31337 only). The batch, in order: `newAdapter.acceptOwnership()`, `vault.setStakeOperator(newAdapter, true)`,
+`vault.setStakeOperator(oldAdapter, false)`, `escrow.setAdapter(newAdapter)`.
 
 ### The timelock
 
@@ -366,8 +420,9 @@ Owner tier, and therefore routable: `acceptOwnership` and `transferOwnership` an
 `updateDelay` (the timelock itself); with the ApeBond route also `setStakeOperator` (vault),
 `upgradeToAndCall` / `acceptOwnership` / `transferOwnership` / `setAdapter` / `recoverSurplus` /
 `recoverSurplusAmount` (escrow, where the amount of `recoverSurplusAmount` is in wei, 18 decimals:
-1,000 $ASSET = 1000000000000000000000) and `setCampaign` / `setCampaignEnabled` / `setCampaignCaller` / `setSoulZapCaller` /
-`setGuardian` / `setValuationWindow` / `acceptOwnership` / `transferOwnership` (adapter). The other two tiers are deliberately NOT here, because
+1,000 $ASSET = 1000000000000000000000) and `setCampaign` / `setCampaignEnabled` / `setCampaignFee` / `setCampaignCaller` / `setSoulZapCaller` /
+`setGuardian` / `setValuationWindow` / `acceptOwnership` / `transferOwnership` (adapter; an operation, single or batch, that would leave a
+campaign switched on without a fee setting is refused, read from the chain and from the operation itself). The other two tiers are deliberately NOT here, because
 routing them through a delay would defeat the reason they exist: the guardian tier is the three
 pauses (`pauseDeposits`, `pauseRebalance`, `pause`), sent directly by the hot key; the operator
 tier is `setTwapParams` and `rescuePosition` (vault, zapper), `sweep` (zapper), `setSigner`,
@@ -473,6 +528,7 @@ LP_TIMELOCK_MIN_DELAY=300 LP_APEBOND_ENABLED=1 LP_APEBOND_SOULZAP_CALLERS=<calle
   LP_APEBOND_MIN_CLIFF_SECONDS=300 LP_APEBOND_CAMPAIGN_ID=apebond-sepolia-1 \
   LP_APEBOND_DOWN_PCT=50 LP_APEBOND_UP_PCT=100 LP_APEBOND_TOLERANCE_TICKS=500 \
   LP_APEBOND_CLIFF_SECONDS=300 LP_APEBOND_BONUS_BPS=1000 LP_APEBOND_MIN_BONUS=1 \
+  LP_APEBOND_FEE_BPS=250 LP_APEBOND_FEE_RECEIVER=<fee address> \
   npx hardhat run scripts/deploy-lp-staking.js --network sepolia
 # 5. the link batch (printed by step 1): schedule, wait 300 s, execute, assert the link
 npx hardhat run scripts/deploy-apebond.js --network sepolia
@@ -1113,7 +1169,8 @@ TIMELOCK_ACTION=execute-batch  TIMELOCK_BATCH=<file> TIMELOCK_SALT_TAG=staking-v
 Before its first transaction a run that deploys the bonus vault checks that the LP vault's Uniswap pool
 serves the 30-minute mean the vault's initializer asks for: at least 1,801 current observation slots
 and 1,800 s of history. Otherwise it stops with nothing sent (`scripts/grow-oracle.js` grows the pool).
-`deploy-apebond.js` (activate) and `deploy-implementation.js` (`BonusEscrow`) make the same check.
+`deploy-apebond.js` (activate, and replace-adapter for the new adapter's own windows) and
+`deploy-implementation.js` (`BonusEscrow`) make the same check.
 
 The deployer owns the three proxies until the batch runs, and sends only the wiring that opens no
 route: `pool.setBonusVault(bonusVault)`, then `transferOwnership(timelock)` on all three (a

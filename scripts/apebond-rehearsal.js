@@ -22,7 +22,11 @@ const { deployContract } = require("./lib/proxies");
 //                                  contract, which deposits it for LP_REHEARSAL_BENEFICIARY. The
 //                                  adapter computes the bonus (value at the vault's TWAP x rate,
 //                                  zero below the minimum) and the escrow records it under the
-//                                  NFT's tokenId — with no balance needed (override O2).
+//                                  NFT's tokenId — with no balance needed (override O2). When the
+//                                  campaign has a fee setting, the run first asks the adapter (a
+//                                  static call) how much it wants and sends that plus 1 % to it from
+//                                  the signer. ApeBond's route does both in one transaction, this
+//                                  test tool in two.
 //   LP_REHEARSAL_PHASE=loop        B.3 P2: the caller buys with ITSELF as the beneficiary and
 //                                  unstakes in the same transaction. The escrow must emit
 //                                  `BonusForfeited`; a claim after the cliff reverts `Forfeited`.
@@ -79,6 +83,7 @@ const ADAPTER_ABI = [
   "function campaigns(bytes32 campaignId) view returns (bool enabled, int24 downTicks, int24 upTicks, int24 toleranceTicks, uint64 bonusCliffSeconds, uint16 bonusBps, uint256 minBonusAmount)",
   "function campaignRange(bytes32 campaignId) view returns (int24 tickLower, int24 tickUpper, int24 currentTick)",
   "function previewBonus(bytes32 campaignId, uint128 liquidity) view returns (uint256 positionValue, uint256 bonus, int24 twapTick)",
+  "error FeeBelowRequired(uint256 paid, uint256 required)",
   "event ApeBondPositionDeposited(uint256 indexed tokenId, bytes32 indexed campaignId, address indexed beneficiary, uint128 liquidity, int24 tickLower, int24 tickUpper, int24 twapTick, uint256 positionValue, uint256 bonusAmount, uint64 bonusUnlockAt)",
 ];
 const ESCROW_ABI = [
@@ -109,6 +114,7 @@ const TOKEN_ABI = [
   "function balanceOf(address) view returns (uint256)",
   "function allowance(address owner, address spender) view returns (uint256)",
   "function approve(address spender, uint256 value) returns (bool)",
+  "function transfer(address to, uint256 value) returns (bool)",
 ];
 const NPM_ABI = [
   "function mint((address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, address recipient, uint256 deadline)) payable returns (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)",
@@ -357,9 +363,40 @@ async function mintCampaignPosition(stack, signer, recipient, range) {
 
 const units = (stack, value) => `${hre.ethers.formatUnits(value, stack.bonusDecimals)} ${stack.bonusSymbol}`;
 
+/**
+ * The campaign's fee, sent to the adapter before the deposit. `deposit` is the call about to be sent: run
+ * as a static call it reverts `FeeBelowRequired(paid, required)` while the adapter holds too little, and
+ * that is the figure sent, plus 1 % for a price that moves meanwhile (the adapter forwards all of it).
+ * Any other answer is left to the real transaction.
+ */
+async function sendCampaignFee(stack, signer, deposit) {
+  let refusal = null;
+  try {
+    await deposit.staticCall();
+  } catch (error) {
+    // Hardhat's provider nests the node's own error object under `data`.
+    const data = error.data && error.data.data ? error.data.data : error.data;
+    refusal = typeof data === "string" ? stack.adapter.interface.parseError(data) : null;
+  }
+  if (!refusal || refusal.name !== "FeeBelowRequired") return;
+  const missing = refusal.args.required - refusal.args.paid;
+  const amount = missing + missing / 100n + 1n;
+  const feeToken = sameValue(stack.token0.target, stack.bonusToken.target) ? stack.token1 : stack.token0;
+  const shown = hre.ethers.formatUnits(amount, await feeToken.decimals());
+  await pools.send(`Sending the campaign's fee to the adapter: ${shown} ${await feeToken.symbol()}`, signer, (o) =>
+    feeToken.connect(signer).transfer(stack.adapter.target, amount, o)
+  );
+}
+
 /** One purchase through the caller contract; returns the deposit event's figures. */
 async function purchase(stack, signer, caller, beneficiary, { loop = false } = {}) {
   const tokenId = await mintCampaignPosition(stack, signer, caller.target);
+  await sendCampaignFee(stack, signer, {
+    staticCall: () =>
+      loop
+        ? caller.depositAndUnstake.staticCall(stack.adapter.target, stack.npmAddress, tokenId, stack.campaignId, stack.vault.target)
+        : caller.deposit.staticCall(stack.adapter.target, stack.npmAddress, tokenId, stack.campaignId, beneficiary),
+  });
   const receipt = loop
     ? await pools.send(`Buying AND unstaking token ${tokenId} in one transaction (the P2 loop)`, signer, (o) =>
         caller.depositAndUnstake(stack.adapter.target, stack.npmAddress, tokenId, stack.campaignId, stack.vault.target, o)

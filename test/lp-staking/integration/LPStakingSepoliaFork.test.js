@@ -3054,6 +3054,9 @@ describe(`LP staking — ${P.name} fork node (real ${P.asset.symbol}/${P.usdc.sy
     const CLIFF = 300;
     const BONUS_BPS = 1000n;
     const MIN_BONUS_WHOLE = "1";
+    // ApeBond's 2.5 %, to an address nothing else in this suite uses.
+    const FEE_BPS = 250n;
+    const FEE_RECEIVER = ethers.getAddress("0x000000000000000000000000000000000000fee1");
 
     let apeRegistryFile = null;
     let apeRun = null;
@@ -3083,6 +3086,8 @@ describe(`LP staking — ${P.name} fork node (real ${P.asset.symbol}/${P.usdc.sy
         LP_APEBOND_VALUATION_WINDOW: String(P.twapWindow),
         LP_APEBOND_BONUS_BPS: String(BONUS_BPS),
         LP_APEBOND_MIN_BONUS: MIN_BONUS_WHOLE,
+        LP_APEBOND_FEE_BPS: String(FEE_BPS),
+        LP_APEBOND_FEE_RECEIVER: FEE_RECEIVER,
         ...extra,
       });
     }
@@ -3129,6 +3134,20 @@ describe(`LP staking — ${P.name} fork node (real ${P.asset.symbol}/${P.usdc.sy
         bonusIsToken0
       );
       return { value, bonus: pv.bonusFor(value, BONUS_BPS, ethers.parseUnits(MIN_BONUS_WHOLE, P.asset.decimals)) };
+    }
+
+    /**
+     * The fee step of ApeBond's route: 2.5 % of the position's value in USDC, sent to the adapter just
+     * before its deposit. With the TWAP settled at `twapTick` every price the adapter reads is that
+     * tick, so this is exactly what it asks for.
+     */
+    async function sendCampaignFee(tokenId, twapTick) {
+      const position = await npm.positions(tokenId);
+      const value = pv.valueAt(position.liquidity, Number(position.tickLower), Number(position.tickUpper), twapTick, !bonusIsToken0);
+      const fee = (value * FEE_BPS) / 10_000n;
+      expect(fee).to.be.greaterThan(0n);
+      await chain.send(usdc.connect(w.deployer).transfer(adapterAddr, fee));
+      return fee;
     }
 
     before(async function () {
@@ -3307,9 +3326,20 @@ describe(`LP staking — ${P.name} fork node (real ${P.asset.symbol}/${P.usdc.sy
       await chain.send(npm.connect(w.soulZapCaller).approve(adapterAddr, tokenId));
 
       expect(await asset.balanceOf(escrowAddr)).to.equal(0n);
+      // Gap 1 of 28 Dec 2026: without the fee the deposit is refused.
+      await chain.expectCustomError(
+        provider,
+        adapter.connect(w.soulZapCaller).depositFor(tokenId, campaignId, beneficiary),
+        adapter.interface,
+        "FeeBelowRequired"
+      );
+      const fee = await sendCampaignFee(tokenId, twapTick);
       const receipt = await chain.send(
         adapter.connect(w.soulZapCaller).depositFor(tokenId, campaignId, beneficiary)
       );
+      expect(chain.parseEvent(receipt, adapter.interface, adapterAddr, "CampaignFeeForwarded").amount).to.equal(fee);
+      expect(await usdc.balanceOf(FEE_RECEIVER)).to.equal(fee);
+      expect(await usdc.balanceOf(adapterAddr)).to.equal(0n);
       const deposited = chain.parseEvent(receipt, adapter.interface, adapterAddr, "ApeBondPositionDeposited");
       const reserved = chain.parseEvent(receipt, escrow.interface, escrowAddr, "BonusReserved");
       const { value, bonus } = await expectedBonus(tokenId, twapTick);
@@ -3340,9 +3370,10 @@ describe(`LP staking — ${P.name} fork node (real ${P.asset.symbol}/${P.usdc.sy
     });
 
     it("E4 the loop — buy and unstake in ONE transaction — forfeits the bonus", async function () {
-      await settleTwap();
+      const twapTick = await settleTwap();
       const reservedBefore = await escrow.totalReserved();
       const { tokenId } = await mintCampaignPosition("deployer", mockCallerAddr);
+      await sendCampaignFee(tokenId, twapTick);
 
       const receipt = await chain.send(
         mockCaller
@@ -3377,6 +3408,7 @@ describe(`LP staking — ${P.name} fork node (real ${P.asset.symbol}/${P.usdc.sy
       const twapTick = await settleTwap();
       const { tokenId: id0 } = await mintCampaignPosition("soulZapCaller", w.soulZapCaller.address);
       await chain.send(npm.connect(w.soulZapCaller).approve(adapterAddr, id0));
+      await sendCampaignFee(id0, twapTick);
       await chain.send(adapter.connect(w.soulZapCaller).depositFor(id0, campaignId, w.dave.address));
       const [, bonus0] = await escrow.reservationOf(id0);
       expect(bonus0).to.be.greaterThan(0n);

@@ -4,7 +4,7 @@
 //
 // Every owner-tier call on them — an upgrade, the zapper wiring, the bonus-escrow link, the
 // stake-operator allowlist, the guardian, the operator, a new reward token, a reward token's
-// switches, the Overture minter, the escrow's adapter and surplus, the adapter's campaigns and
+// switches, the Overture minter, the escrow's adapter and surplus, the adapter's campaigns, their fees and
 // callers, an ownership move, and the timelock's own delay — has to go through this contract: schedule
 // it, wait out `minDelay`, execute it. The operator tier is NOT here (`setTwapParams`,
 // `rescuePosition`, `sweep`, `setSigner`, `recoverExcess`, `mintRewardToken`, the epoch
@@ -118,6 +118,15 @@
 //
 // `status` and `cancel` need no batch variant — both take an id, and a batch id is an id.
 // `pending` lists a batch as one row with every call under it.
+//
+// ──────────────────────── a campaign needs its fee ────────────────────────
+//
+// A schedule or an execute, single or batch, that would leave an ApeBond campaign switched on without a
+// fee setting is REFUSED (krumbgf's request of 29 Dec 2026): without one a position can get the
+// bonus with no fee for ApeBond. The check starts from the adapter's state on chain and applies the
+// operation's own `setCampaign`, `setCampaignEnabled` and `setCampaignFee` calls in order. Switching
+// a campaign off always passes. An adapter from before the fee has no such setting, so none of its
+// campaigns can be switched on from here.
 //
 // ──────────────────────── environment ────────────────────────
 //
@@ -443,6 +452,13 @@ const OWNER_TIER = {
     signature: "function setCampaignCaller(bytes32 campaignId, address caller, bool allowed)",
     kinds: [ADAPTER_KIND],
     note: "permits or removes one caller for one campaign (the global allowlist is also needed)",
+  },
+  setCampaignFee: {
+    signature: "function setCampaignFee(bytes32 campaignId, uint16 feeBps, address feeReceiver)",
+    kinds: [ADAPTER_KIND],
+    note:
+      "the fee a campaign's deposits must bring, as basis points of the position's value (250 for " +
+      "ApeBond's 2.5 %), and who receives it; a campaign may not be switched on without one",
   },
   setValuationWindow: {
     signature: "function setValuationWindow(uint32 window)",
@@ -915,6 +931,53 @@ async function refuseStakingPoolUpgrades(pools, chainId, provider, calls) {
   }
 }
 
+const CAMPAIGN_STATE_ABI = [
+  "function campaigns(bytes32 campaignId) view returns (bool enabled, int24 downTicks, int24 upTicks, int24 toleranceTicks, uint64 bonusCliffSeconds, uint16 bonusBps, uint256 minBonusAmount)",
+  "function campaignFees(bytes32 campaignId) view returns (uint16 feeBps, address feeReceiver)",
+];
+const CAMPAIGN_FNS = ["setCampaign", "setCampaignEnabled", "setCampaignFee"];
+
+/**
+ * Refuses an operation after which a campaign it touches is switched on and has no fee (krumbgf's
+ * request of 29 Dec 2026, see the top of the file). The operation is atomic, so only its END state
+ * counts. A target without the getter counts as "off" and "no fee" (an adapter from before the fee has
+ * no setting); a read that fails for another reason, an endpoint for example, stops the run.
+ */
+async function refuseCampaignsWithoutFee(provider, calls) {
+  const states = new Map();
+  for (const call of calls) {
+    if (!CAMPAIGN_FNS.includes(call.fn)) continue;
+    const args = coerceArgs(call.fn, call.args);
+    const campaignId = String(args[0]).toLowerCase();
+    const key = `${call.target}:${campaignId}`;
+    if (!states.has(key)) {
+      const adapter = new ethers.Contract(call.target, CAMPAIGN_STATE_ABI, provider);
+      const unanswered = (fallback) => async (error) => {
+        // The target has code and the call reverted or returned nothing: the getter is not there.
+        // Hardhat's provider reports a revert by its message only.
+        const reverted = ["CALL_EXCEPTION", "BAD_DATA"].includes(error.code) || /revert/i.test(error.message);
+        if (reverted && (await provider.getCode(call.target)) !== "0x") return fallback;
+        throw error;
+      };
+      const enabled = await adapter.campaigns(campaignId).then((c) => c.enabled, unanswered(false));
+      const feeBps = await adapter.campaignFees(campaignId).then((f) => f.feeBps, unanswered(0n));
+      states.set(key, { target: call.target, campaignId, enabled, feeBps });
+    }
+    const state = states.get(key);
+    if (call.fn === "setCampaign") state.enabled = args[1][0];
+    else if (call.fn === "setCampaignEnabled") state.enabled = args[1];
+    else state.feeBps = args[1];
+  }
+  for (const { target, campaignId, enabled, feeBps } of states.values()) {
+    if (!enabled || feeBps > 0n) continue;
+    throw new Error(
+      `Refused: campaign ${campaignId} on ${target} would be switched on without a fee setting, and a position ` +
+        `could then get its bonus with no fee for ApeBond. Put setCampaignFee(${campaignId}, <basis points>, ` +
+        `<receiver>) into the same batch, or execute it first.`
+    );
+  }
+}
+
 /**
  * The one shape an `approve` may take in a batch (review fix of 2026-12-10): it is directly
  * followed by `addRewards(amount)` on its spender, with the same amount, so the timelock's allowance
@@ -1065,6 +1128,7 @@ async function main() {
     await refusePermanentRevocations(timelock, batch.calls);
     await refuseStakingPoolUpgrades(pools, chainId, hre.ethers.provider, batch.calls);
     refuseUnsafeTransfers(pools, chainId, batch.calls);
+    await refuseCampaignsWithoutFee(hre.ethers.provider, batch.calls);
 
     console.log(
       `\nBatch of ${batch.calls.length} call(s)` + (batch.tag ? ` [tag ${batch.tag}]` : "")
@@ -1146,6 +1210,7 @@ async function main() {
   await refusePermanentRevocations(timelock, [op]);
   await refuseStakingPoolUpgrades(pools, chainId, hre.ethers.provider, [op]);
   refuseUnsafeTransfers(pools, chainId, [op]);
+  await refuseCampaignsWithoutFee(hre.ethers.provider, [op]);
 
   const signer = await pools.getSigner();
   const context = { pools, timelock, timelockAddress, chainId, minDelay, signer };
@@ -2060,6 +2125,7 @@ module.exports = {
   resolveApproveEntry,
   refuseStakingPoolUpgrades,
   refuseUnsafeTransfers,
+  refuseCampaignsWithoutFee,
   encodeScheduleBatch,
   encodeExecuteBatch,
   describeCall,

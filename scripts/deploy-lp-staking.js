@@ -183,6 +183,9 @@ const {
 //                                 least the pool's tick spacing (500)
 //   LP_APEBOND_CLIFF_SECONDS …  — cliff, rate, minimum, switch: see `readCampaign` in
 //                                 scripts/lib/apebond.js
+//   LP_APEBOND_FEE_BPS          — the fee a deposit into the campaign must bring, in basis points of the
+//                                 position's value (ApeBond's 2.5 % is 250), and
+//   LP_APEBOND_FEE_RECEIVER     — who receives it: both REQUIRED with a campaign
 //   LP_APEBOND_BATCH_FILE       — where the link batch is filed (apebond-link-batch.json beside
 //                                 the registry)
 //
