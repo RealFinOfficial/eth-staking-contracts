@@ -49,6 +49,9 @@ import {pathToFileURL} from "node:url";
 // `stable`. Bump the pin and this string together, never one alone.
 export const PINNED_BASIS = "forge-1.7-ir-minimum";
 
+// ── Pinned floors, re-measured 2026-12-31, second time (the adapter as its own fee receiver) ──
+//    ApeBondPositionAdapter lines 225 -> 226 (226 hit), branches 51 -> 52 (52): the `InvalidFeeReceiver`
+//    check in `setCampaignFee`. No other file moved.
 // ── Pinned floors, re-measured 2026-12-31 (the final adapter: the fee passes through, the 40 % rule) ──
 //    ApeBondPositionAdapter lines 189 -> 225 (225 hit), branches 43 -> 51 (51): `setCampaignFee`, the floor
 //    at three prices and the forward (`_forwardFee`, `_valueInFeeToken`), the share rule (`_requireShare`,
@@ -257,7 +260,7 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 //
 // | file                        | lines             | branches        |
 // |-----------------------------|-------------------|-----------------|
-// | ApeBondPositionAdapter.sol  | 100.00% (225/225) | 100.00% (51/51) |
+// | ApeBondPositionAdapter.sol  | 100.00% (226/226) | 100.00% (52/52) |
 // | BonusEscrow.sol             |  97.76% (131/134) | 100.00% (28/28) |
 // | LPStakingVault.sol          |  98.09% (205/209) | 100.00% (37/37) |
 // | LPZapper.sol                |  96.08% (98/102)  | 100.00% (20/20) |
@@ -348,8 +351,8 @@ export const PINNED_BASIS = "forge-1.7-ir-minimum";
 // contrived tests that could not move them.
 export const PER_FILE_FLOORS = {
   "contracts/lp-staking/ApeBondPositionAdapter.sol": {
-    lines: {found: 225, minHit: 225},
-    branches: {found: 51, minHit: 51},
+    lines: {found: 226, minHit: 226},
+    branches: {found: 52, minHit: 52},
   },
   "contracts/lp-staking/BonusEscrow.sol": {
     lines: {found: 134, minHit: 131},

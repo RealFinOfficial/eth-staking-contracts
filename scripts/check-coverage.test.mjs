@@ -128,12 +128,12 @@ test("one newly uncovered branch fails the gate — every branch floor is the ce
 // ceiling: a line that arrives uncovered has to fail, exactly the way a branch does.
 test("the adapter's line floor is its ceiling — one uncovered line fails", () => {
   const lcov = buildLcov({
-    "contracts/lp-staking/ApeBondPositionAdapter.sol": {lines: [224, 225], branches: [51, 51]},
+    "contracts/lp-staking/ApeBondPositionAdapter.sol": {lines: [225, 226], branches: [52, 52]},
   });
   const {code, stderr} = runChecker(lcov);
   assert.equal(code, 1);
-  assert.match(stderr, /ApeBondPositionAdapter\.sol: lines coverage 99\.56% \(224\/225\)/);
-  assert.match(stderr, /below the floor 100\.00% \(225\/225\)/);
+  assert.match(stderr, /ApeBondPositionAdapter\.sol: lines coverage 99\.56% \(225\/226\)/);
+  assert.match(stderr, /below the floor 100\.00% \(226\/226\)/);
 });
 
 test("all violations are reported, not just the first", () => {
