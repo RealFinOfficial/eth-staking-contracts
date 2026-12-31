@@ -1122,8 +1122,8 @@
       "address": "0xb63E4D7BdE61A815B561C0f79312942FD5C1E593",
       "deployTx": "0xce67ab36b685b29f30828fb09e07904878c70bca6dc4d8fa4031522158a6c156",
       "block": 103174794,
-      "implementation": "0x2E843054c400aC4d5f7Ee5C1FB20DB3b3b85172a",
-      "implementationTx": "0x1d32428b27ba6a13b86c3a078a69511d8754357b73a97b7d38caa04f5aedbdeb",
+      "implementation": "0x264cd2Da70919318b6405718C2E3Ce97687Ac878",
+      "implementationTx": "0xd2190ed8022f8c8c672edccbd75aaf808088d667efa0c370ea8ba0f0157811dc",
       "bonusToken": "0xEe0064A1FeCef1afa02371b711b2076409D17415",
       "vault": "0x7954b91BDAFfBf8A3b73c2E9b3a065C352DA7Ad5",
       "owner": "0x885d4bb17a32f47ACDD4F308c2BF16898A3686b9",
@@ -1187,12 +1187,12 @@
       "address": "0x915699FED7e87d7Ce190C7BF6acFF4C525f46a2d",
       "deployTx": "0x84fe9c48ae9f403b8df13672326ea1627b8612595a33425d43b01d95b6adf6e6",
       "block": 103222095,
-      "implementation": "0xb7B237F5FaF1D4e8E2C4155dc22E13B49ad08fDC",
-      "implementationTx": "0x408d24143570e91323b157fbc09fac561b9e236ffcc975a0b8cb0e4ab491f46d",
+      "implementation": "0xc9f43A327588c4d30CaC0032fb0C9C2e553D4e1e",
+      "implementationTx": "0xe7f1692935d152c62e5b192d59a1fafa336a02993af72831405051f50bd0ff40",
       "bonusToken": "0xEe0064A1FeCef1afa02371b711b2076409D17415",
       "pool": "0x61B9C30404117fb9a434a067AFeBB9f395C1D70f",
       "vault": "0x7954b91BDAFfBf8A3b73c2E9b3a065C352DA7Ad5",
-      "owner": "0xb5c3Df50F7a63E2bB50E2463fa59Ad2ff5A70474"
+      "owner": "0x885d4bb17a32f47ACDD4F308c2BF16898A3686b9"
     },
     "StakingMigrator": {
       "address": "0x2F8B3A06D37A0ee89BA928f40f4a8435eA57cB0D",
