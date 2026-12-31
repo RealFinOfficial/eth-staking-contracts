@@ -10,7 +10,7 @@ const {
   APEBOND_CLIFF_SECONDS,
   APEBOND_MIN_CLIFF_SECONDS,
 } = require("./helpers/constants");
-const { valueAt, bonusFor } = require("./helpers/positionValue");
+const { valueAt, bonusFor, getAmountsForLiquidity, getSqrtRatioAtTick } = require("./helpers/positionValue");
 const { anyValue } = require("@nomicfoundation/hardhat-chai-matchers/withArgs");
 
 /**
@@ -34,6 +34,8 @@ const { anyValue } = require("@nomicfoundation/hardhat-chai-matchers/withArgs");
  *   - THE LOOP (P2): buy and unstake in one transaction forfeits the bonus.
  *   - THE FEE PASSES THROUGH (gap 1 of 28 Dec 2026): a campaign's deposits bring at least its share of
  *     the position's lowest value at three prices, and the adapter forwards all it holds.
+ *   - THE 40 % RULE at the purchase: a deposit that gets a bonus holds 40 % of its value in $ASSET at the
+ *     price before this second's trades and at the pool's 30-minute mean, as at a rebalance.
  *   - The two admin tiers (timelock owner: campaigns, callers, guardian; guardian: the pause) and
  *     the NFT receipt window.
  *   - `depositFor` writes nothing to the adapter's own storage.
@@ -709,7 +711,9 @@ describe("ApeBondPositionAdapter", function () {
         .to.be.revertedWithCustomError(adapter, "PriceOutsideTwapBounds")
         .withArgs(MAX_DEVIATION_TICKS + 1, 0, MAX_DEVIATION_TICKS);
 
-      await pool.setTicks(MAX_DEVIATION_TICKS, 0); // the bound itself is inside
+      // The bound itself is inside: on the side where the $ASSET price stands above its mean (the
+      // other side is where the 40 % rule answers).
+      await pool.setTicks(bonusIsToken0 ? MAX_DEVIATION_TICKS : -MAX_DEVIATION_TICKS, 0);
       await (
         await deposit()
       ).tx;
@@ -850,6 +854,87 @@ describe("ApeBondPositionAdapter", function () {
       const { tx } = await deposit();
       await expect(tx).to.not.emit(adapter, "CampaignFeeForwarded");
       expect(await quote.balanceOf(adapterAddr)).to.equal(5n);
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────
+  describe("A bonus needs 40 % $ASSET in the position", function () {
+    const LEAST = 4000n;
+    const up = (ticks) => (bonusIsToken0 ? ticks : -ticks);
+
+    /** The $ASSET share of the campaign band's position at `tick`, in basis points, rounded down. */
+    async function share(tick) {
+      const [lower, upper] = await liveBand();
+      const amounts = getAmountsForLiquidity(
+        getSqrtRatioAtTick(tick),
+        getSqrtRatioAtTick(lower),
+        getSqrtRatioAtTick(upper),
+        LIQUIDITY
+      );
+      const held = bonusIsToken0 ? amounts[0] : amounts[1];
+      return (held * 10_000n) / valueAt(LIQUIDITY, lower, upper, tick, bonusIsToken0);
+    }
+
+    /** The price stood `ticks` away for the vault's whole window, spot included. */
+    async function hold(ticks) {
+      await pool.setTicks(up(ticks), 0);
+      await pool.setRecentTick(up(ticks), TWAP_WINDOW);
+    }
+
+    it("refuses at the 30-minute mean a band bought around a price held down, and takes it later", async function () {
+      await hold(-600); // 600 s of the 1,800: the mean stands at -200
+      const atMean = await share(up(-200));
+      expect(atMean).to.be.lessThan(LEAST);
+      const { tx, tokenId } = await deposit();
+      await expect(tx).to.be.revertedWithCustomError(adapter, "BonusTokenShareTooLow").withArgs(atMean, LEAST, true);
+      expect(await nfpm.ownerOf(tokenId)).to.equal(soulZapAddr);
+
+      await pool.setRecentTick(up(-600), 1_800);
+      await (await deposit({ tokenId })).tx;
+      expect(await escrow.isActive(tokenId)).to.equal(true);
+    });
+
+    it("refuses at the price before this second's trades, and does not count the purchase's own swap", async function () {
+      await pool.setTicks(up(-300), 0);
+      await pool.setOpeningTick(0);
+      const before = await share(0);
+      expect(before).to.be.lessThan(LEAST);
+      await expect((await deposit()).tx)
+        .to.be.revertedWithCustomError(adapter, "BonusTokenShareTooLow")
+        .withArgs(before, LEAST, false);
+
+      await pool.setTicks(up(300), 0); // the route bought $ASSET: more of it at the price before
+      const { tx, tokenId } = await deposit();
+      await tx;
+      expect(await escrow.isActive(tokenId)).to.equal(true);
+    });
+
+    it("refuses a position with no $ASSET at the price now, whatever it held a second ago", async function () {
+      await adapter.setCampaign(CAMPAIGN, campaignConfig({ downTicks: 1, upTicks: 1 }));
+      await pool.setTicks(0, up(-200));
+      await pool.setOpeningTick(up(-200));
+      const [tickLower, tickUpper] = bonusIsToken0 ? [-180, -60] : [60, 180];
+      await expect((await deposit({ position: { tickLower, tickUpper } })).tx)
+        .to.be.revertedWithCustomError(adapter, "BonusTokenShareTooLow")
+        .withArgs(0n, LEAST, false);
+    });
+
+    it("does not ask a deposit that gets no bonus, and leaves the previews as quotes", async function () {
+      await hold(-600);
+      expect((await adapter.previewBonus(CAMPAIGN, LIQUIDITY)).bonus).to.be.greaterThan(0n);
+      const { tx, tokenId } = await deposit({ position: { liquidity: SMALL_LIQUIDITY } });
+      await tx;
+      expect(await vault.stakerOf(tokenId)).to.equal(alice.address);
+    });
+
+    it("runs on the escrow's constants, whatever the valuation window, on a pool that serves them", async function () {
+      expect(await adapter.SHARE_WINDOW()).to.equal(await escrow.VALUATION_WINDOW());
+      expect(await adapter.MIN_SHARE_BPS()).to.equal(await escrow.MIN_SHARE_BPS());
+      await pool.setObservationCardinality(1800);
+      const Adapter = await ethers.getContractFactory("ApeBondPositionAdapter");
+      await expect(deployAdapter({ valuationWindow: 300 }))
+        .to.be.revertedWithCustomError(Adapter, "CardinalityTooLow")
+        .withArgs(1800, 1801);
     });
   });
 

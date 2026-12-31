@@ -64,8 +64,10 @@ notification after the unlock (`lpSettled`, appended; `LpBonusSettled`), and `re
 stale record after the unlock too. Items 19 ("Change of 2026-11-10") and 20 ("Follow-up").
 
 Revision 2026-12-31 (the final `ApeBondPositionAdapter`, a new deployment beside the live one): ApeBond's
-fee passes through the adapter (`setCampaignFee`, `FeeBelowRequired`, `CampaignFeeForwarded`). Item 17, "The
-fee passes through the adapter". Neither the escrow nor the vault changes.
+fee passes through the adapter (`setCampaignFee`, `FeeBelowRequired`, `CampaignFeeForwarded`), and a
+deposit that gets a bonus holds at least 40 % of its value in `$ASSET`, the rule of `BonusEscrow` at a
+rebalance (`BonusTokenShareTooLow`). Item 17, "The fee passes through the adapter" and "The 40 % rule at
+the purchase". Neither the escrow nor the vault changes.
 
 Nothing here is an open bug. Items that need a decision before deployment say so.
 
@@ -1132,7 +1134,7 @@ cannot be used to escape the delay it is changing.
 | `LPTimelock` | 6,550 | 18,026 |
 | `LPProxy` | 163 | 24,413 |
 | `ApeBondPositionAdapter` (lane 2) | 10,180 | 14,396 |
-| `ApeBondPositionAdapter` (31 Dec 2026, with the fee) | 16,368 | 8,208 |
+| `ApeBondPositionAdapter` (final, 31 Dec 2026: the fee and the 40 % rule) | 17,592 | 6,984 |
 | `BonusEscrow` (implementation, lane 2) | 9,086 | 15,490 |
 
 The vault grew 15,256 -> 16,516 B for the bonus-escrow link and the two notifications (item 15);
@@ -1313,7 +1315,8 @@ adapter's escrow (`vault.bonusEscrow() == escrow`, else `EscrowNotLinked`) → p
 allowlist AND campaign allowlist → campaign exists and is enabled → beneficiary not zero / adapter
 / vault / position manager (SEC-05, item 11) → caller owns the NFT and approved the adapter → pool,
 fee, ticks within the tolerance of the band computed from the spot tick
-(`TickRangeOutsideTolerance`), liquidity > 0 → TWAP within bounds → value and bonus → with a fee setting, the fee (`FeeBelowRequired`) and its forward → pull the
+(`TickRangeOutsideTolerance`), liquidity > 0 → TWAP within bounds → value and bonus → with a bonus, the
+40 % rule (`BonusTokenShareTooLow`) → with a fee setting, the fee (`FeeBelowRequired`) and its forward → pull the
 NFT in the receive window, `vault.stakeFor` → `escrow.reserve` when the bonus is above zero →
 custody assertion → `ApeBondPositionDeposited(tokenId, campaignId, beneficiary, liquidity,
 tickLower, tickUpper, twapTick, positionValue, bonusAmount, bonusUnlockAt)`. The three reported
@@ -1354,6 +1357,26 @@ anyone. So a position could reach `depositFor` and get the bonus without the fee
   decision for krumbgf and Vladimir.
 - The floor can be pushed: a price pushed down inside the transaction lowers it by a few percent at a
   larger cost (krumbgf's figures of 29 Dec 2026: 1.61 USDC saved for 16.79 USD on a purchase of 1,600 USDC).
+
+**The 40 % rule at the purchase (31 Dec 2026, krumbgf's request of 29 Dec).** The band is placed around
+spot, and spot is checked only against the vault's 5-minute mean. A price held 50 % down for five
+minutes therefore bought a band far under the real price, almost only USDC once the price was back
+(the live adapter accepts it, `test_HeldPrice_ABandBoughtFarUnderTheRealPriceIsRefused`). Now a deposit that
+gets a bonus needs at least `MIN_SHARE_BPS` = 40 % of its value in `$ASSET`, else
+`BonusTokenShareTooLow(shareBps, minShareBps, atMeanPrice)` reverts the whole purchase, the fee with it. It
+is item 18's share rule, with its constants, its error and its three reads:
+- at the pool's tick BEFORE the trades of the current second (`OracleHistory.meanAndOpeningTick`), because
+  the route's own swap has just moved `slot0`;
+- SOME `$ASSET` at `slot0` when the pool has moved in this second. The band check already guarantees it while a
+  campaign's offsets are above its tolerance (6,932 against 500 ticks on mainnet);
+- at the pool's mean over `SHARE_WINDOW` = 1800 s, a constant like the escrow's `VALUATION_WINDOW` and not
+  the adapter's owner-set `valuationWindow`, so a shorter valuation window cannot weaken it. The constructor
+  proves that the pool serves it.
+A deposit without a bonus is not asked. `previewBonus` and `previewBonusAt` stay quotes: neither the share
+nor the fee is in them. The wait after a real fall, for a purchase of 1,620 USDC on the campaign band
+(same fork, tried every 30 s): none after −10 %; after −15 % the vault's own bound refuses for about 1.5
+minutes and the rule adds nothing; 4.5 minutes after −20 % and 13 minutes after −30 %, of which the
+vault's bound alone is about 2.5 and 3.5.
 
 **Writes nothing.** `depositFor` changes no storage of the adapter: the reentrancy lock
 (`ReentrancyGuardTransient`) and the NFT receive window are EIP-1153 transient storage, so the
@@ -1401,8 +1424,11 @@ ticks) bound spot at each deposit.
 
 Tests: `test/forge/unit/ApeBondAdapterBranches.t.sol` (every revert by selector and arguments, the
 order of the checks, the formula against `PositionValue`, the minimum's inclusive boundary, the
-custody assertion through `MisreportingVault`), `test/forge/unit/ApeBondCampaignFee.t.sol`
-(the fee), `test/forge/unit/BonusEscrowHooks.t.sol` (through the real vault), `test/lp-staking/ApeBondPositionAdapter.test.js` (a BigInt port of the contract
+custody assertion through `MisreportingVault`), `test/forge/unit/ApeBondCampaignFee.t.sol` and
+`ApeBondPurchaseShare.t.sol` (the two rules of 31 Dec 2026), `test/forge/invariant/ApeBondPurchaseInvariants.t.sol`
+(no stake without the fee, no bonus under 40 %), `test/forge/fork/ApeBondAdapterFork.t.sol` (the replacement
+through the live C-Chain timelock, the four real purchases, #93177, the corner of the floor, the waits
+after a fall), `test/forge/unit/BonusEscrowHooks.t.sol` (through the real vault), `test/lp-staking/ApeBondPositionAdapter.test.js` (a BigInt port of the contract
 math, `test/lp-staking/helpers/positionValue.js`), and the integration suites.
 
 ## 18. `BonusEscrow` — the whole life of a bonus (B.3, stack #6 and the mainnet launch)
@@ -1519,7 +1545,8 @@ down to −50 % kept 99.3 % of the bonus. So every single move has to leave $ASS
   97.7 %. Tokens that really go back to the wallet cut the bonus as before.
 - LIMITS: the market can turn a range into USDC after a rise; whoever holds the price far down for
   minutes across blocks can move the mean (about 186,000 $ASSET at the depth of 28 Dec 2026, at the risk
-  of others buying it), and the same at a purchase through the adapter.
+  of others buying it), and the same at a purchase through the adapter (which has the share rule too
+  since 31 Dec 2026, item 17; before that five minutes were enough there).
 
 **The P3 vector** (B.3 §3): the document's first no-swap rebalance, $10,000 at $0.25 from 0.2000–0.3125
 to 0.1368–0.25075, would leave USDC under the price and is refused

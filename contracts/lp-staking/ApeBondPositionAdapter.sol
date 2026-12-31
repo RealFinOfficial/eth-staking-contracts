@@ -103,6 +103,19 @@ interface IApeBondPool {
  *  the window it was held: a -5 % price held for 5 minutes raises the bonus by about 0.4 % at
  *  1800 s, against about 2.5 % at the vault's 300 s. Uncollected fees are not counted.
  *
+ *  A BONUS NEEDS $ASSET IN THE POSITION (krumbgf's request of 29 Dec 2026). The bonus is paid for
+ *  carrying the $ASSET price risk. The band sits around spot, and spot is checked only against the
+ *  vault's 5-minute mean, so a price held down for five minutes used to buy a band far under the
+ *  real price: almost only USDC once the price was back. So a deposit that gets a bonus is accepted
+ *  only when at least {MIN_SHARE_BPS} (40 %) of the position's value is the bonus token, at the
+ *  current price and at the pool's mean over {SHARE_WINDOW} (30 minutes); otherwise the whole
+ *  purchase reverts with {BonusTokenShareTooLow}. It is the rule {BonusEscrow} applies to a
+ *  rebalance, with its constants, its error and its reading of "current": the pool's tick BEFORE the
+ *  trades of the current second ({OracleHistory-meanAndOpeningTick}), which the route's own swap has
+ *  not moved, and SOME of the bonus token at `slot0` when the pool has moved in that second. Right
+ *  after a sharp fall an honest purchase waits until the mean has followed, at most 30 minutes. A
+ *  deposit without a bonus is not asked, and the two previews do not ask it: they are quotes.
+ *
  *  NO LIMIT OF ANY KIND (override O2, 2026-10-05). A campaign carries its band (two offsets and
  *  a tolerance, below), its cliff (`bonusCliffSeconds`), its rate (`bonusBps`, at most 10,000)
  *  and its minimum bonus (`minBonusAmount`, D6 — below it the position is staked normally and
@@ -250,6 +263,16 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
 
     /// @notice Basis-point denominator; also the ceiling of `bonusBps` (the whole value).
     uint16 public constant BPS = 10_000;
+
+    /// @notice The window whose mean tick judges the share of a purchase, in seconds: the pool's
+    ///         30-minute mean, the constant `BonusEscrow` judges a rebalance with
+    ///         (`BonusEscrow.VALUATION_WINDOW`). Not {valuationWindow}, which the owner may shorten to
+    ///         300 s: a price held down for five minutes must never fill this one.
+    uint32 public constant SHARE_WINDOW = 1800;
+
+    /// @notice The least share of its value a position with a bonus must hold in the bonus token, in
+    ///         basis points: 40 %, as at a rebalance (`BonusEscrow.MIN_SHARE_BPS`).
+    uint256 public constant MIN_SHARE_BPS = 4_000;
 
     // ──────────────────────── Immutables ───────────────────────
 
@@ -410,6 +433,13 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
     ///      router did not transfer the fee, or not all of it, before the deposit.
     error FeeBelowRequired(uint256 paid, uint256 required);
 
+    /// @dev The position would get a bonus and holds only `shareBps` of its value in the bonus token,
+    ///      under `minShareBps`. The error `BonusEscrow` raises at a rebalance. `atMeanPrice` false: at
+    ///      the price before the trades of the current second (or none of it at the price now). True:
+    ///      at the pool's mean over {SHARE_WINDOW}, so the price has just fallen, or was held down;
+    ///      the same purchase passes once the mean has caught up with a price that stays.
+    error BonusTokenShareTooLow(uint256 shareBps, uint256 minShareBps, bool atMeanPrice);
+
     /// @dev The constructor was given a zero cliff floor.
     error ZeroMinCliff();
 
@@ -514,7 +544,8 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
      *        default it to 1800, `LP_APEBOND_VALUATION_WINDOW`). Bounded and checked against the
      *        pool's history exactly like {setValuationWindow}, so the pool must already serve it.
      * @dev The pool's token pair, fee and tick spacing are READ, never configured: a campaign can
-     *      only ever be about the vault's own pool, so a configured copy could only be wrong.
+     *      only ever be about the vault's own pool, so a configured copy could only be wrong. The
+     *      pool must serve {SHARE_WINDOW} too, whatever `valuationWindow_` is.
      */
     constructor(
         address _positionManager,
@@ -554,6 +585,8 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
         tickSpacing = pool_.tickSpacing();
         minCliffSeconds = minCliffSeconds_;
 
+        OracleHistory.requireServes(IUniswapV3Pool(address(pool_)), SHARE_WINDOW);
+
         guardian = _guardian;
         emit GuardianSet(address(0), _guardian);
         emit DepositsPausedSet(false);
@@ -582,7 +615,10 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
      *        8. value = valueAt(position, the mean tick over {valuationWindow}); bonus = value x
      *           bonusBps / 10,000, zero below the campaign's minimum (D6 — staked normally, no
      *           reservation);
-     *       8a. when the campaign requires a fee ({setCampaignFee}): required = feeBps /
+     *       8a. a bonus above zero needs at least {MIN_SHARE_BPS} of the position's value in the
+     *           bonus token, at the pool's tick before the trades of the current second and at its
+     *           mean over {SHARE_WINDOW}, and some of it at `slot0` ({BonusTokenShareTooLow});
+     *       8b. when the campaign requires a fee ({setCampaignFee}): required = feeBps /
      *           10,000 of the lowest of the position's values at the mean tick, at the current tick
      *           and at the vault's own mean tick, in the fee token ({_forwardFee} says why three);
      *           revert when the adapter holds less, otherwise forward its WHOLE fee-token balance to
@@ -604,6 +640,7 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
         _checkBeneficiary(beneficiary);
         Deposit memory d = _checkPosition(tokenId, campaign);
         _price(d, campaign);
+        if (d.bonus > 0) _requireShare(d);
         _forwardFee(tokenId, campaignId, d);
 
         _receiving = true;
@@ -687,8 +724,8 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
      *         returns right now, and the position value it is a share of. Zero bonus below the
      *         minimum.
      * @dev For quotes and tests. Reverts like {depositFor} when the campaign is unknown or spot is
-     *      outside the TWAP bounds. It does not check the fee: a deposit can still be
-     *      refused for it.
+     *      outside the TWAP bounds. It checks neither the share of the bonus token nor the fee: a
+     *      deposit can still be refused for either.
      */
     function previewBonus(bytes32 campaignId, uint128 liquidity)
         external
@@ -986,7 +1023,34 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
     }
 
     /**
-     * @dev Step 8a: the campaign's fee, checked against the lowest of the position's values at three
+     * @dev Step 8a, `BonusEscrow._scaled`'s share rule for a purchase. The price before this second's
+     *      trades is checked first, then the price now, then the mean, so the error says "another
+     *      range" before it says "wait". The price now is asked for SOME of the bonus token only, as
+     *      in the escrow. With a campaign whose offsets exceed its tolerance the band check already
+     *      guarantees that; a narrower campaign lets an NFT lie wholly beside spot.
+     */
+    function _requireShare(Deposit memory d) private view {
+        (int24 meanTick, int24 currentTick) =
+            OracleHistory.meanAndOpeningTick(IUniswapV3Pool(address(_pool)), SHARE_WINDOW);
+        _requireShareAt(d, currentTick, false);
+        (, int24 tickNow,,,,,) = _pool.slot0();
+        if (tickNow != currentTick) {
+            (, uint256 held) = PositionValue.partsAt(d.liquidity, d.tickLower, d.tickUpper, tickNow, bonusIsToken0);
+            if (held == 0) revert BonusTokenShareTooLow(0, MIN_SHARE_BPS, false);
+        }
+        _requireShareAt(d, meanTick, true);
+    }
+
+    /// @dev The bonus token's share of the position's value at `tick`, rounded down, against the least.
+    function _requireShareAt(Deposit memory d, int24 tick, bool atMeanPrice) private view {
+        (uint256 value, uint256 held) =
+            PositionValue.partsAt(d.liquidity, d.tickLower, d.tickUpper, tick, bonusIsToken0);
+        uint256 shareBps = value == 0 ? 0 : Math.mulDiv(held, BPS, value);
+        if (shareBps < MIN_SHARE_BPS) revert BonusTokenShareTooLow(shareBps, MIN_SHARE_BPS, atMeanPrice);
+    }
+
+    /**
+     * @dev Step 8b: the campaign's fee, checked against the lowest of the position's values at three
      *      prices, in the fee token, then the whole balance forwarded. Does nothing at a zero share.
      *      The fee ApeBond sends is a share of the purchase's INPUT, which this contract cannot see.
      *      Measured at one price only, the position can look worth more than that input:

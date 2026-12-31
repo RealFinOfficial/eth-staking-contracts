@@ -986,9 +986,10 @@ contract ApeBondAdapterBranchesTest is ApeBondHarness {
     }
 
     /// @dev The value is taken at the TWAP, not the spot: with spot moved inside the bounds the
-    ///      reservation is still the TWAP formula.
+    ///      reservation is still the TWAP formula. The $ASSET price is above its mean, as after the
+    ///      route's own swap; below it by that much the 40 % rule answers ({ApeBondPurchaseShare}).
     function test_DepositFor_8_ValuesAtTheTwapNotTheSpot() public {
-        poolMock.setTicks(480, 0);
+        poolMock.setTicks(_tk(480), 0);
         uint256 tokenId = _buy(alice, BUY_LIQUIDITY);
         (, uint256 expected) = _expectedBonus(BUY_LIQUIDITY); // valued at poolMock.twapTick() == 0
         (, uint256 amount,,,) = escrow.reservationOf(tokenId);

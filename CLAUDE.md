@@ -162,9 +162,12 @@ An un-flagged run is byte-for-byte the stack above, with `bonusEscrow = 0`:
   least that share of the position's LOWEST value at three prices (the valuation mean, `slot0`, the
   vault's own mean) in the pool's token that is not the bonus token, else
   `FeeBelowRequired(paid, required)`; the adapter then forwards its WHOLE balance of that token
-  (`CampaignFeeForwarded`). The
-  adapter live on C-Chain since the launch (`0x961D…3549`) does not have it: it comes with a new
-  deployment and `replace-adapter`. `depositFor`
+  (`CampaignFeeForwarded`). The scripts refuse a campaign without a fee setting. **A bonus needs 40 %
+  `$ASSET` in the position (2026-12-31)**: `BonusTokenShareTooLow`, the escrow's rebalance rule at the
+  purchase with its constants (`SHARE_WINDOW` 1800, `MIN_SHARE_BPS` 4000), at the tick before this
+  second's trades and at the 30-minute mean, some of it at `slot0`; not asked without a bonus. The
+  adapter live on C-Chain since the launch (`0x961D…3549`) has NEITHER: both come with a new
+  deployment and `replace-adapter` (scripts/README.md). `depositFor`
   writes no storage (transient reentrancy lock and receive window). No rescue, no sweep, no
   arbitrary call. Owner (the timelock): `setCampaign`, `setCampaignEnabled`, `setCampaignFee`, `setCampaignCaller`,
   `setSoulZapCaller`, `setGuardian`; the vault's operator (read live from `vault.operator()`,
@@ -531,7 +534,7 @@ scripts/             — Deployment and interaction scripts (see scripts/README.
   lib/proxies.js            — deployContract / deployProxyPair: the one code path every proxy is
                               born through (validate, implementation, LPProxy, forceImport)
   lib/oracle.js             — The 30-minute oracle check (1,801 slots, 1,800 s of history) that
-                              deploy-staking-v3.js, deploy-apebond.js (activate) and
+                              deploy-staking-v3.js, deploy-apebond.js (activate, replace-adapter) and
                               deploy-implementation.js (BonusEscrow) make before they send
   deploy-lp-staking.js      — Deploys the whole LP stack: the timelock first, then the five
                               proxies, each born owned by it with its final roles and links
@@ -625,10 +628,10 @@ never run `test-live/`.
 
 The **ApeBond route has no tier of its own.** Its unit coverage sits in the Hardhat unit tier
 (`ApeBondPositionAdapter.test.js`, `BonusEscrow.test.js`) and the Foundry tiers
-(`ApeBondAdapterBranches.t.sol`, `ApeBondCampaignFee.t.sol`,
+(`ApeBondAdapterBranches.t.sol`, `ApeBondCampaignFee.t.sol`, `ApeBondPurchaseShare.t.sol`,
 `BonusEscrowBranches.t.sol`, `BonusEscrowHooks.t.sol` through the
-real vault, `PositionValue.t.sol`, `fork/PositionValueFork.t.sol`,
-`invariant/BonusEscrowInvariants.t.sol`); its deploy and link scripts are `DeployApeBond.test.js`;
+real vault, `PositionValue.t.sol`, `fork/PositionValueFork.t.sol`, `fork/ApeBondAdapterFork.t.sol` on the live
+C-Chain stack, `invariant/BonusEscrowInvariants.t.sol`, `invariant/ApeBondPurchaseInvariants.t.sol`); its deploy and link scripts are `DeployApeBond.test.js`;
 the operator scripts that follow (`fund-escrow.js`, `apebond-rehearsal.js`) are
 `ApeBondOperatorScripts.test.js`; the in-place activation of a lane-1 (mainnet-shaped) vault is
 `integration/ApeBondUpgradeInPlace.test.js`; and the end-to-end scenario on real Uniswap is the
