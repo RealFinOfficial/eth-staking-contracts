@@ -156,9 +156,17 @@ An un-flagged run is byte-for-byte the stack above, with `bonusEscrow = 0`:
   kind**: a campaign is its two price offsets (`downTicks`, `upTicks`) and its `toleranceTicks`
   around the pool price at the purchase (`campaignRange` places the band around the spot tick at
   each deposit; an NFT edge further off reverts `TickRangeOutsideTolerance`), its cliff (at least
-  the adapter's immutable `minCliffSeconds`, audit C-14), rate and minimum. `depositFor`
+  the adapter's immutable `minCliffSeconds`, audit C-14), rate and minimum. **The fee passes
+  through (2026-12-31)**: a campaign's fee setting (`setCampaignFee(campaignId, feeBps, feeReceiver)`,
+  250 bps for ApeBond's 2.5 % of the input, kept apart from the campaign) makes every deposit bring at
+  least that share of the position's LOWEST value at three prices (the valuation mean, `slot0`, the
+  vault's own mean) in the pool's token that is not the bonus token, else
+  `FeeBelowRequired(paid, required)`; the adapter then forwards its WHOLE balance of that token
+  (`CampaignFeeForwarded`). The
+  adapter live on C-Chain since the launch (`0x961D…3549`) does not have it: it comes with a new
+  deployment and `replace-adapter`. `depositFor`
   writes no storage (transient reentrancy lock and receive window). No rescue, no sweep, no
-  arbitrary call. Owner (the timelock): `setCampaign`, `setCampaignEnabled`, `setCampaignCaller`,
+  arbitrary call. Owner (the timelock): `setCampaign`, `setCampaignEnabled`, `setCampaignFee`, `setCampaignCaller`,
   `setSoulZapCaller`, `setGuardian`; the vault's operator (read live from `vault.operator()`,
   audit C-29): `setGuardian`, `pauseDeposits` and `unpauseDeposits` (the only tier that unpauses,
   audit L-01); guardian (a pause key): `pauseDeposits`
@@ -617,7 +625,8 @@ never run `test-live/`.
 
 The **ApeBond route has no tier of its own.** Its unit coverage sits in the Hardhat unit tier
 (`ApeBondPositionAdapter.test.js`, `BonusEscrow.test.js`) and the Foundry tiers
-(`ApeBondAdapterBranches.t.sol`, `BonusEscrowBranches.t.sol`, `BonusEscrowHooks.t.sol` through the
+(`ApeBondAdapterBranches.t.sol`, `ApeBondCampaignFee.t.sol`,
+`BonusEscrowBranches.t.sol`, `BonusEscrowHooks.t.sol` through the
 real vault, `PositionValue.t.sol`, `fork/PositionValueFork.t.sol`,
 `invariant/BonusEscrowInvariants.t.sol`); its deploy and link scripts are `DeployApeBond.test.js`;
 the operator scripts that follow (`fund-escrow.js`, `apebond-rehearsal.js`) are

@@ -2,6 +2,8 @@
 pragma solidity 0.8.38;
 
 import "@openzeppelin/contracts/access/Ownable2Step.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import "@openzeppelin/contracts/utils/math/Math.sol";
@@ -78,7 +80,14 @@ interface IApeBondPool {
  *  the caller's own transaction this contract decides whether REAL accepts it, COMPUTES the
  *  campaign bonus from the position itself, stakes the position in the vault for the buyer, and
  *  records the bonus in {BonusEscrow} under the position's `tokenId`. It swaps nothing, mints
- *  nothing, touches no ERC-20 and holds nothing between transactions.
+ *  nothing, moves no ERC-20 except the campaign fee (below) and holds nothing between
+ *  transactions.
+ *
+ *  THE FEE PASSES THROUGH. A campaign may require a fee ({setCampaignFee}), paid in the pool's
+ *  token that is NOT the bonus token. The router transfers it here in the same transaction, just
+ *  before {depositFor}, which reverts when it is short and otherwise forwards the adapter's whole
+ *  balance of that token to the campaign's fee receiver. The adapter holds no fee token between
+ *  transactions: the fee arrives and leaves inside one deposit.
  *
  *  THE CONTRACT COMPUTES THE BONUS (P1, A1). There is no signature, no purchase id and no bonus
  *  number from the router or from a backend. The bonus is
@@ -146,7 +155,9 @@ interface IApeBondPool {
  *  `vault.setStakeOperator(new, true)`, `vault.setStakeOperator(old, false)`,
  *  `escrow.setAdapter(new)` (B.3 §5.5). Nothing is migrated: no id book, no counter.
  *
- *  NO RESCUE, NO SWEEP, NO ARBITRARY CALL. No function here moves a token on anyone's say-so. A
+ *  NO RESCUE, NO SWEEP, NO ARBITRARY CALL. No function here moves a token on anyone's say-so: the
+ *  campaign fee goes to the receiver the timelock set, and nowhere else. The fee token that arrives
+ *  outside a deposit leaves with the next deposit that owes a fee; any other ERC-20 stays here. A
  *  position NFT pushed in by a plain `transferFrom` outside a deposit is unrecoverable here; a
  *  safe transfer outside a deposit is rejected by {onERC721Received}.
  *
@@ -154,7 +165,7 @@ interface IApeBondPool {
  *
  *    | tier                            | functions                                              |
  *    |---------------------------------|--------------------------------------------------------|
- *    | owner (timelock)                | {setCampaign}, {setCampaignEnabled},                   |
+ *    | owner (timelock)                | {setCampaign}, {setCampaignEnabled}, {setCampaignFee}, |
  *    |                                 | {setCampaignCaller}, {setSoulZapCaller}, {setGuardian},|
  *    |                                 | {setValuationWindow}                                   |
  *    | vault operator (multisig, read  | {setGuardian} (audit C-29), {pauseDeposits},           |
@@ -176,6 +187,8 @@ interface IApeBondPool {
  *  (bounded to a 300..3600 s window and 1823 ticks).
  */
 contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC721Receiver {
+    using SafeERC20 for IERC20;
+
     // ──────────────────────── Types ────────────────────────────
 
     /**
@@ -206,14 +219,28 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
         uint256 minBonusAmount;
     }
 
+    /**
+     * @notice The fee a campaign requires with every deposit. Kept apart from {CampaignConfig}, so
+     *         {setCampaign} neither reads nor changes it.
+     * @param feeBps The fee as a share of the position's value in the fee token, in basis points
+     *        (<= 10,000). Zero: no fee is required.
+     * @param feeReceiver Where the fee is forwarded. Never zero while `feeBps` is above zero.
+     */
+    struct CampaignFee {
+        uint16 feeBps;
+        address feeReceiver;
+    }
+
     /// @dev One deposit's computed figures, carried in memory to stay inside the stack limit
     ///      (optimizer 200, no via-IR). `twapTick` is the tick the position is valued at: the
-    ///      mean tick over {valuationWindow}.
+    ///      mean tick over {valuationWindow}. `vaultMeanTick` is the mean tick of the vault's own,
+    ///      shorter window (`vault.previewTwap()`), one of the three prices of the fee's floor.
     struct Deposit {
         uint128 liquidity;
         int24 tickLower;
         int24 tickUpper;
         int24 twapTick;
+        int24 vaultMeanTick;
         uint64 unlockAt;
         uint256 positionValue;
         uint256 bonus;
@@ -223,7 +250,6 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
 
     /// @notice Basis-point denominator; also the ceiling of `bonusBps` (the whole value).
     uint16 public constant BPS = 10_000;
-
 
     // ──────────────────────── Immutables ───────────────────────
 
@@ -272,6 +298,9 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
     /// @notice Campaign id => caller => true while that caller may deposit into that campaign.
     mapping(bytes32 => mapping(address => bool)) public campaignCallers;
 
+    /// @notice Campaign id => the fee it requires. Unset means no fee.
+    mapping(bytes32 => CampaignFee) public campaignFees;
+
     /// @dev True only inside the adapter's own NFT pull. Transient: never persisted.
     bool private transient _receiving;
 
@@ -308,6 +337,16 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
 
     /// @notice A campaign was switched on or off. Full new state.
     event CampaignEnabledSet(bytes32 indexed campaignId, bool enabled);
+
+    /// @notice A campaign's required fee changed. Full new state.
+    event CampaignFeeSet(bytes32 indexed campaignId, uint16 feeBps, address feeReceiver);
+
+    /// @notice One deposit's fee was forwarded. `amount` is the adapter's whole balance of the fee
+    ///         token (the pool's token that is not the bonus token), so it can exceed the
+    ///         required fee.
+    event CampaignFeeForwarded(
+        uint256 indexed tokenId, bytes32 indexed campaignId, address indexed feeReceiver, uint256 amount
+    );
 
     /// @notice A caller was permitted for, or removed from, one campaign. Full new state.
     event CampaignCallerSet(bytes32 indexed campaignId, address indexed caller, bool allowed);
@@ -363,6 +402,13 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
 
     /// @dev `bonusBps` above 10,000 (more than the whole value).
     error BonusBpsTooHigh(uint16 bonusBps);
+
+    /// @dev `feeBps` above 10,000 (more than the whole value).
+    error FeeBpsTooHigh(uint16 feeBps);
+
+    /// @dev The adapter holds less of the fee token than the campaign's fee on this position: the
+    ///      router did not transfer the fee, or not all of it, before the deposit.
+    error FeeBelowRequired(uint256 paid, uint256 required);
 
     /// @dev The constructor was given a zero cliff floor.
     error ZeroMinCliff();
@@ -536,6 +582,12 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
      *        8. value = valueAt(position, the mean tick over {valuationWindow}); bonus = value x
      *           bonusBps / 10,000, zero below the campaign's minimum (D6 — staked normally, no
      *           reservation);
+     *       8a. when the campaign requires a fee ({setCampaignFee}): required = feeBps /
+     *           10,000 of the lowest of the position's values at the mean tick, at the current tick
+     *           and at the vault's own mean tick, in the fee token ({_forwardFee} says why three);
+     *           revert when the adapter holds less, otherwise forward its WHOLE fee-token balance to
+     *           the fee receiver. The adapter holds no fee token between transactions: the fee
+     *           arrives and leaves inside one deposit;
      *        9. the NFT is pulled in, the vault approved, `vault.stakeFor(beneficiary, tokenId)`;
      *       10. a bonus above zero is reserved in the escrow, unlocking after the campaign's cliff;
      *       11. custody assertion: the vault owns the NFT and credits the beneficiary;
@@ -552,6 +604,7 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
         _checkBeneficiary(beneficiary);
         Deposit memory d = _checkPosition(tokenId, campaign);
         _price(d, campaign);
+        _forwardFee(tokenId, campaignId, d);
 
         _receiving = true;
         positionManager.safeTransferFrom(msg.sender, address(this), tokenId);
@@ -634,7 +687,8 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
      *         returns right now, and the position value it is a share of. Zero bonus below the
      *         minimum.
      * @dev For quotes and tests. Reverts like {depositFor} when the campaign is unknown or spot is
-     *      outside the TWAP bounds.
+     *      outside the TWAP bounds. It does not check the fee: a deposit can still be
+     *      refused for it.
      */
     function previewBonus(bytes32 campaignId, uint128 liquidity)
         external
@@ -707,6 +761,23 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
         CampaignConfig storage campaign = _existing(campaignId);
         campaign.enabled = enabled;
         emit CampaignEnabledSet(campaignId, enabled);
+    }
+
+    /**
+     * @notice Sets the fee every later deposit into `campaignId` must bring, and who receives it.
+     *         A `feeBps` of zero means no fee is required.
+     * @dev Owner tier (the timelock). The campaign need not be configured yet, as with
+     *      {setCampaignCaller}. The fee is paid in the pool's token that is not the bonus token and
+     *      is measured on the lowest of the position's values at three prices, not on the
+     *      purchase's input amount, which this contract cannot see: see {_forwardFee}.
+     * @param feeBps The required share of the position's value, in basis points (<= 10,000).
+     * @param feeReceiver The address the fee is forwarded to; not zero when `feeBps` is above zero.
+     */
+    function setCampaignFee(bytes32 campaignId, uint16 feeBps, address feeReceiver) external onlyOwner {
+        if (feeBps > BPS) revert FeeBpsTooHigh(feeBps);
+        if (feeBps > 0 && feeReceiver == address(0)) revert ZeroAddress();
+        campaignFees[campaignId] = CampaignFee({feeBps: feeBps, feeReceiver: feeReceiver});
+        emit CampaignFeeSet(campaignId, feeBps, feeReceiver);
     }
 
     /// @notice Permits or removes one caller for one campaign. A caller needs this AND the global
@@ -902,6 +973,7 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
     function _price(Deposit memory d, CampaignConfig memory campaign) private view {
         (int24 currentTick, int24 twapTick, int24 maxDeviationTicks, bool withinBounds) = vault.previewTwap();
         if (!withinBounds) revert PriceOutsideTwapBounds(currentTick, twapTick, maxDeviationTicks);
+        d.vaultMeanTick = twapTick;
 
         int24 valuationTick = OracleHistory.meanTick(IUniswapV3Pool(address(_pool)), valuationWindow);
         d.twapTick = valuationTick;
@@ -911,6 +983,44 @@ contract ApeBondPositionAdapter is Ownable2Step, ReentrancyGuardTransient, IERC7
         if (bonus < campaign.minBonusAmount) bonus = 0;
         d.bonus = bonus;
         if (bonus > 0) d.unlockAt = SafeCast.toUint64(block.timestamp + campaign.bonusCliffSeconds);
+    }
+
+    /**
+     * @dev Step 8a: the campaign's fee, checked against the lowest of the position's values at three
+     *      prices, in the fee token, then the whole balance forwarded. Does nothing at a zero share.
+     *      The fee ApeBond sends is a share of the purchase's INPUT, which this contract cannot see.
+     *      Measured at one price only, the position can look worth more than that input:
+     *        - the mean over {valuationWindow} trails a fall for half an hour;
+     *        - the current tick is lifted by the route's own swap;
+     *        - after a sharp fall a large purchase meets BOTH at once, so the mean of the vault's
+     *          shorter window, which follows the fall within minutes, is the third (krumbgf's
+     *          proposal of 29 Dec 2026, adopted on the fork grid of 31 Dec 2026).
+     *      What the third one does not cover: in the first three minutes after a fall of more than
+     *      12 % a purchase of about 7,700 USDC and up (at the pool's depth of 31 Dec 2026) can still
+     *      be asked for more than 2.5 % of its input. It reverts as a whole and passes minutes later;
+     *      `ApeBondAdapterFork.t.sol` pins where.
+     */
+    function _forwardFee(uint256 tokenId, bytes32 campaignId, Deposit memory d) private {
+        CampaignFee memory campaignFee = campaignFees[campaignId];
+        if (campaignFee.feeBps == 0) return;
+
+        (, int24 currentTick,,,,,) = _pool.slot0();
+        uint256 feeValue = Math.min(
+            Math.min(_valueInFeeToken(d, d.twapTick), _valueInFeeToken(d, currentTick)),
+            _valueInFeeToken(d, d.vaultMeanTick)
+        );
+        uint256 required = Math.mulDiv(feeValue, campaignFee.feeBps, BPS);
+        IERC20 feeToken = IERC20(bonusIsToken0 ? token1 : token0);
+        uint256 paid = feeToken.balanceOf(address(this));
+        if (paid < required) revert FeeBelowRequired(paid, required);
+
+        feeToken.safeTransfer(campaignFee.feeReceiver, paid);
+        emit CampaignFeeForwarded(tokenId, campaignId, campaignFee.feeReceiver, paid);
+    }
+
+    /// @dev The position's value at `tick` in the pool's token that is not the bonus token.
+    function _valueInFeeToken(Deposit memory d, int24 tick) private view returns (uint256) {
+        return PositionValue.valueAt(d.liquidity, d.tickLower, d.tickUpper, tick, !bonusIsToken0);
     }
 
     /// @dev Bounds-checks the window, checks the pool serves it now and forever after, stores it.

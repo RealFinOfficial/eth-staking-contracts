@@ -1358,6 +1358,8 @@ contract AccessControlTest is LocalHarness {
             adapter.setCampaignCaller(keccak256("existing"), refused[i], true);
             vm.expectRevert(notOwner);
             adapter.setSoulZapCaller(refused[i], true);
+            vm.expectRevert(notOwner);
+            adapter.setCampaignFee(keccak256("existing"), 250, refused[i]);
             vm.expectRevert(abi.encodeWithSelector(ApeBondPositionAdapter.NotOwnerOrOperator.selector, refused[i]));
             adapter.setGuardian(refused[i]);
             vm.expectRevert(notOwner);

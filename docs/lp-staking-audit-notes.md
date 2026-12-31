@@ -63,6 +63,10 @@ pays an LP record only while the vault holds the position for its user or once s
 notification after the unlock (`lpSettled`, appended; `LpBonusSettled`), and `reconcileLp` cleans a
 stale record after the unlock too. Items 19 ("Change of 2026-11-10") and 20 ("Follow-up").
 
+Revision 2026-12-31 (the final `ApeBondPositionAdapter`, a new deployment beside the live one): ApeBond's
+fee passes through the adapter (`setCampaignFee`, `FeeBelowRequired`, `CampaignFeeForwarded`). Item 17, "The
+fee passes through the adapter". Neither the escrow nor the vault changes.
+
 Nothing here is an open bug. Items that need a decision before deployment say so.
 
 ---
@@ -1128,6 +1132,7 @@ cannot be used to escape the delay it is changing.
 | `LPTimelock` | 6,550 | 18,026 |
 | `LPProxy` | 163 | 24,413 |
 | `ApeBondPositionAdapter` (lane 2) | 10,180 | 14,396 |
+| `ApeBondPositionAdapter` (31 Dec 2026, with the fee) | 16,368 | 8,208 |
 | `BonusEscrow` (implementation, lane 2) | 9,086 | 15,490 |
 
 The vault grew 15,256 -> 16,516 B for the bonus-escrow link and the two notifications (item 15);
@@ -1308,7 +1313,7 @@ adapter's escrow (`vault.bonusEscrow() == escrow`, else `EscrowNotLinked`) → p
 allowlist AND campaign allowlist → campaign exists and is enabled → beneficiary not zero / adapter
 / vault / position manager (SEC-05, item 11) → caller owns the NFT and approved the adapter → pool,
 fee, ticks within the tolerance of the band computed from the spot tick
-(`TickRangeOutsideTolerance`), liquidity > 0 → TWAP within bounds → value and bonus → pull the
+(`TickRangeOutsideTolerance`), liquidity > 0 → TWAP within bounds → value and bonus → with a fee setting, the fee (`FeeBelowRequired`) and its forward → pull the
 NFT in the receive window, `vault.stakeFor` → `escrow.reserve` when the bonus is above zero →
 custody assertion → `ApeBondPositionDeposited(tokenId, campaignId, beneficiary, liquidity,
 tickLower, tickUpper, twapTick, positionValue, bonusAmount, bonusUnlockAt)`. The three reported
@@ -1316,9 +1321,46 @@ input fields (`inputToken`, gross, net) are left out, the document's recommendat
 O4. A second deposit of the same NFT cannot earn a second bonus: the escrow keeps every record,
 forfeited ones included, and refuses a duplicate.
 
+**The fee passes through the adapter (31 Dec 2026).** Found on 28 Dec 2026: ApeBond's fee was a plain
+USDC transfer in ApeBond's route, and its PositionForwarder, the only allowed caller, can be called by
+anyone. So a position could reach `depositFor` and get the bonus without the fee; it was tried once
+(#93177, 25 Dec 2026). Now the route sends the fee to the adapter just before the deposit:
+- THE SETTING: `setCampaignFee(campaignId, feeBps, feeReceiver)`, owner (the timelock), at most 10,000 bps,
+  no share without a receiver (`FeeBpsTooHigh`, `ZeroAddress`). It is stored apart from `CampaignConfig`,
+  so `setCampaign` neither reads nor changes it. A campaign without a setting asks for no fee, and the
+  scripts refuse to configure or enable one (`scripts/lib/apebond.js`, `scripts/lp-timelock.js`).
+- THE FEE TOKEN is the pool's token that is not the bonus token (USDC).
+- THE FLOOR: ApeBond's fee is 2.5 % of the purchase's INPUT, which the adapter cannot see. It asks for
+  `feeBps` (250) of the LOWEST of the position's values at three prices: the mean over `valuationWindow`,
+  the current tick (`slot0`), and the mean of the vault's own window (300 s). Less than that at the
+  adapter reverts `FeeBelowRequired(paid, required)` and the whole purchase with it.
+- THE FORWARD: the adapter's WHOLE balance of the fee token goes to the receiver
+  (`CampaignFeeForwarded(tokenId, campaignId, feeReceiver, amount)`). So several deposits in one
+  transaction each bring their fee just before their own deposit, and USDC that arrives outside a
+  deposit leaves with the next one, as its fee. A campaign with a zero share leaves the balance alone.
+- A purchase too small for a bonus still owes the fee.
+- A receiver that cannot take USDC (Circle's blocklist, for example) stops every purchase of the campaign until
+  `setCampaignFee` names another one, which waits out the timelock.
+- WHY THREE PRICES: the 30-minute mean trails a fall, and the route's own swap lifts the current price,
+  so after a sharp fall a large purchase meets both high at once. On a C-Chain fork (block 104,537,600,
+  purchases built like ApeBond's route with exactly 2.5 %, each at the sizes where the floor is
+  highest) two prices refused honest purchases from a fall of 12 % on, up to four minutes after it. The
+  vault's 5-minute mean was krumbgf's proposal of 29 Dec 2026 for that case.
+- WHAT IS LEFT: up to three minutes after a fall of 15 % or more (in the first seconds from 12 % on) a
+  purchase of about 7,700 USDC and up can still be asked for more than 2.5 % of its input. At worst the
+  fee sent was 1.7 % under the fee asked after a fall of 20 % and 3.9 % under it after 30 %, one minute
+  after the fall. The purchase reverts, the buyer keeps the money, and the same purchase passes minutes later. The value at the price before the purchase's own swap, which the 40 % rule already
+  reads, would leave no such case: the fee sent was 2.7 % or more above it in every cell. Not built; a
+  decision for krumbgf and Vladimir.
+- The floor can be pushed: a price pushed down inside the transaction lowers it by a few percent at a
+  larger cost (krumbgf's figures of 29 Dec 2026: 1.61 USDC saved for 16.79 USD on a purchase of 1,600 USDC).
+
 **Writes nothing.** `depositFor` changes no storage of the adapter: the reentrancy lock
 (`ReentrancyGuardTransient`) and the NFT receive window are EIP-1153 transient storage, so the
 contract's storage is configuration set by the timelock and nothing else (pragma `0.8.38` since audit I-02).
+
+The two ERC-20 calls it makes are the fee's (a balance read and a transfer to the campaign's receiver),
+and it holds no fee token between transactions unless somebody sends some outside a deposit.
 
 **Pool facts are read, never configured.** `token0`, `token1`, `fee` and `tickSpacing` are read
 from the vault (and its pool) at construction; `bonusIsToken0` from `escrow.bonusToken()`, which
@@ -1330,7 +1372,10 @@ hook will ever forfeit.
 adapter holds configuration only. Replacement (B.3 §5.5) is a new deployment, its campaigns and
 callers, the nomination of the timelock, then ONE timelock batch `adapter.acceptOwnership()`,
 `vault.setStakeOperator(new, true)`, `vault.setStakeOperator(old, false)`, `escrow.setAdapter(new)`
-(`scripts/deploy-apebond.js LP_APEBOND_MODE=replace-adapter`).
+(`scripts/deploy-apebond.js LP_APEBOND_MODE=replace-adapter`). When the fee setting arrives with the new
+adapter, ApeBond's route must switch at the same moment: before the batch only the old route works,
+after it only the new one, and a purchase on the wrong side reverts as a whole. USDC must never be sent
+to an adapter from before the fee: it has no function that could move it.
 
 **Two-step ownership (audit L-03).** The adapter is `Ownable2Step` and `renounceOwnership` reverts
 `RenounceDisabled`, like the five proxies and the escrow. The deploying key configures it, then
@@ -1339,7 +1384,7 @@ in a third state, `owner() == deployer` and `pendingOwner() == timelock`, and th
 is `adapter.acceptOwnership()`. The scripts add that call exactly in that state, resume from it and
 check it (`LP_APEBOND_MODE=verify` asserts `pendingOwner() == timelock` before execution).
 
-**Two tiers.** Owner (the timelock): `setCampaign`, `setCampaignEnabled`, `setCampaignCaller`,
+**Two tiers.** Owner (the timelock): `setCampaign`, `setCampaignEnabled`, `setCampaignFee`, `setCampaignCaller`,
 `setSoulZapCaller`, `setGuardian`. `setGuardian` also accepts the vault's operator, read live from
 `vault.operator()` (audit C-29; `NotOwnerOrOperator` for anyone else), so a leaked pause key is
 replaced without the timelock delay. Guardian (a pause key, `LP_APEBOND_GUARDIAN`, default the
@@ -1356,8 +1401,8 @@ ticks) bound spot at each deposit.
 
 Tests: `test/forge/unit/ApeBondAdapterBranches.t.sol` (every revert by selector and arguments, the
 order of the checks, the formula against `PositionValue`, the minimum's inclusive boundary, the
-custody assertion through `MisreportingVault`), `test/forge/unit/BonusEscrowHooks.t.sol` (through
-the real vault), `test/lp-staking/ApeBondPositionAdapter.test.js` (a BigInt port of the contract
+custody assertion through `MisreportingVault`), `test/forge/unit/ApeBondCampaignFee.t.sol`
+(the fee), `test/forge/unit/BonusEscrowHooks.t.sol` (through the real vault), `test/lp-staking/ApeBondPositionAdapter.test.js` (a BigInt port of the contract
 math, `test/lp-staking/helpers/positionValue.js`), and the integration suites.
 
 ## 18. `BonusEscrow` — the whole life of a bonus (B.3, stack #6 and the mainnet launch)

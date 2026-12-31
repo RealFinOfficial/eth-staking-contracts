@@ -32,6 +32,8 @@ const { anyValue } = require("@nomicfoundation/hardhat-chai-matchers/withArgs");
  *   - The order of the twelve steps: every rejection fires with the values its error names, and
  *     a failed purchase leaves nothing behind.
  *   - THE LOOP (P2): buy and unstake in one transaction forfeits the bonus.
+ *   - THE FEE PASSES THROUGH (gap 1 of 28 Dec 2026): a campaign's deposits bring at least its share of
+ *     the position's lowest value at three prices, and the adapter forwards all it holds.
  *   - The two admin tiers (timelock owner: campaigns, callers, guardian; guardian: the pause) and
  *     the NFT receipt window.
  *   - `depositFor` writes nothing to the adapter's own storage.
@@ -761,6 +763,97 @@ describe("ApeBondPositionAdapter", function () {
   });
 
   // ─────────────────────────────────────────────────────────────
+  describe("The campaign fee passes through the adapter", function () {
+    const FEE_BPS = 250n; // ApeBond's 2.5 %
+    let receiver;
+
+    /** `ticks` of $ASSET price: up for a positive number, in either token order. */
+    const up = (ticks) => (bonusIsToken0 ? ticks : -ticks);
+    /** What the adapter must ask for: 2.5 % of the lowest value at `ticks`, in the token that is not the bonus's. */
+    async function required(...ticks) {
+      const [lower, upper] = await liveBand();
+      const values = ticks.map((tick) => valueAt(LIQUIDITY, lower, upper, tick, !bonusIsToken0));
+      return (values.reduce((a, b) => (a < b ? a : b)) * FEE_BPS) / 10_000n;
+    }
+
+    beforeEach(async function () {
+      receiver = keeper.address;
+      await adapter.setCampaignFee(CAMPAIGN, FEE_BPS, receiver);
+    });
+
+    it("sets, announces and clears the fee; owner only, bounded, never without a receiver", async function () {
+      await expect(adapter.setCampaignFee(OTHER_CAMPAIGN, FEE_BPS, bob.address))
+        .to.emit(adapter, "CampaignFeeSet")
+        .withArgs(OTHER_CAMPAIGN, FEE_BPS, bob.address);
+      expect([...(await adapter.campaignFees(OTHER_CAMPAIGN))]).to.deep.equal([FEE_BPS, bob.address]);
+      await adapter.setCampaignFee(OTHER_CAMPAIGN, 0, ZERO);
+      expect([...(await adapter.campaignFees(OTHER_CAMPAIGN))]).to.deep.equal([0n, ZERO]);
+
+      await expect(adapter.setCampaignFee(CAMPAIGN, 10_001, receiver))
+        .to.be.revertedWithCustomError(adapter, "FeeBpsTooHigh")
+        .withArgs(10_001);
+      await expect(adapter.setCampaignFee(CAMPAIGN, FEE_BPS, ZERO)).to.be.revertedWithCustomError(adapter, "ZeroAddress");
+      for (const caller of [guardian, stranger]) {
+        await expect(adapter.connect(caller).setCampaignFee(CAMPAIGN, 0, ZERO))
+          .to.be.revertedWithCustomError(adapter, "OwnableUnauthorizedAccount")
+          .withArgs(caller.address);
+      }
+    });
+
+    it("refuses a deposit without the fee and one unit under it, and forwards the whole balance from it on", async function () {
+      const asked = await required(0);
+      const { tx, tokenId } = await deposit();
+      await expect(tx).to.be.revertedWithCustomError(adapter, "FeeBelowRequired").withArgs(0n, asked);
+      expect(await nfpm.ownerOf(tokenId)).to.equal(soulZapAddr);
+
+      await quote.transfer(adapterAddr, asked - 1n);
+      await expect((await deposit({ tokenId })).tx)
+        .to.be.revertedWithCustomError(adapter, "FeeBelowRequired")
+        .withArgs(asked - 1n, asked);
+
+      await quote.transfer(adapterAddr, 8n); // 7 units more than asked, sent outside any deposit
+      await expect((await deposit({ tokenId })).tx)
+        .to.emit(adapter, "CampaignFeeForwarded")
+        .withArgs(tokenId, CAMPAIGN, receiver, asked + 7n);
+      expect(await quote.balanceOf(receiver)).to.equal(asked + 7n);
+      expect(await quote.balanceOf(adapterAddr)).to.equal(0n);
+      expect(await vault.stakerOf(tokenId)).to.equal(alice.address);
+
+      // Nothing is left for the next one.
+      await expect((await deposit()).tx).to.be.revertedWithCustomError(adapter, "FeeBelowRequired");
+    });
+
+    it("asks at the lowest of three prices: the long mean, the price now, the vault's own mean", async function () {
+      // [spot, long mean, the last 600 s], in $ASSET price ticks; the vault's window here is 600 s.
+      const cases = [
+        [[100, 0, 0], 0],
+        [[-60, 0, 0], -60],
+        [[100, 0, -90], -90],
+      ];
+      for (const [[spot, mean, recent], lowest] of cases) {
+        await pool.setTicks(up(spot), up(mean));
+        await pool.setRecentTick(up(recent), recent === 0 ? 0 : TWAP_WINDOW);
+        const asked = await required(up(lowest));
+        const long = Number((await adapter.previewBonus(CAMPAIGN, LIQUIDITY)).twapTick);
+        const vaultMean = Number((await vault.previewTwap()).twapTick);
+        expect(asked).to.equal(await required(up(spot), long, vaultMean));
+        await expect((await deposit()).tx).to.be.revertedWithCustomError(adapter, "FeeBelowRequired").withArgs(0n, asked);
+      }
+    });
+
+    it("asks for no fee and forwards nothing at a zero share, and still asks when there is no bonus", async function () {
+      const small = await deposit({ position: { liquidity: SMALL_LIQUIDITY } });
+      await expect(small.tx).to.be.revertedWithCustomError(adapter, "FeeBelowRequired");
+
+      await adapter.setCampaignFee(CAMPAIGN, 0, receiver);
+      await quote.transfer(adapterAddr, 5n);
+      const { tx } = await deposit();
+      await expect(tx).to.not.emit(adapter, "CampaignFeeForwarded");
+      expect(await quote.balanceOf(adapterAddr)).to.equal(5n);
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────
   describe("The band around the price at purchase (decision of 14 Oct 2026)", function () {
     it("places the offsets around the pool's spot tick and returns that tick", async function () {
       const [lower, upper, currentTick] = await adapter.campaignRange(CAMPAIGN);
@@ -1123,6 +1216,7 @@ describe("ApeBondPositionAdapter", function () {
           as.setCampaignEnabled(CAMPAIGN, false),
           as.setCampaignCaller(CAMPAIGN, caller.address, true),
           as.setSoulZapCaller(caller.address, true),
+          as.setCampaignFee(CAMPAIGN, 0, ZERO),
         ];
         for (const call of calls) {
           await expect(call)
