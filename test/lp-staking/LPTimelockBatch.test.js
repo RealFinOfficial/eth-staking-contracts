@@ -735,6 +735,85 @@ describe("lp-timelock.js — batches", function () {
       expect(message).to.include("endpoint down");
     });
 
+    /**
+     * The operation that makes an adapter live: `setStakeOperator(adapter, true)` on the vault or
+     * `setAdapter(adapter)` on the escrow. Every campaign the adapter ever set (its `CampaignSet`
+     * events, and the record) is read: one that is switched on without a fee refuses the operation.
+     */
+    it("refuses to make an adapter live while one of its campaigns has no fee", async function () {
+      const Escrow = await ethers.getContractFactory("BonusEscrow");
+      const escrow = await upgrades.deployProxy(Escrow, [timelockAddr, ethers.ZeroAddress], {
+        kind: "uups",
+        constructorArgs: [token0Addr, vaultAddr],
+        unsafeAllow: UUPS_UNSAFE_ALLOW,
+      });
+      const escrowAddr = await escrow.getAddress();
+      const Adapter = await ethers.getContractFactory("ApeBondPositionAdapter");
+      const a = await Adapter.deploy(nfpmAddr, vaultAddr, escrowAddr, deployer.address, guardian.address, 300, 1800);
+      const target = await a.getAddress();
+      const block = (await a.deploymentTransaction().wait()).blockNumber;
+      const SECOND = ethers.id("apebond.campaign.second");
+
+      const accept = { target, fn: "acceptOwnership", args: [] };
+      const stake = { target: vaultAddr, fn: "setStakeOperator", args: [target, "true"] };
+      const unstake = { target: vaultAddr, fn: "setStakeOperator", args: [target, "false"] };
+      const link = { target: escrowAddr, fn: "setAdapter", args: [target] };
+      const recorded = { ApeBondPositionAdapter: { address: other.address, pendingAdapter: target, pendingAdapterBlock: block } };
+      const check = (ops, registry = recorded) =>
+        lpTimelock.refuseCampaignsWithoutFee(ethers.provider, lpTimelock.buildBatch(ops).calls, registry);
+      const messageOf = async (ops, registry) => {
+        let message = "passed";
+        await check(ops, registry).catch((error) => (message = error.message));
+        return message;
+      };
+
+      // No campaign at all: nothing can be bought through it, and the operation passes.
+      expect(await messageOf([accept, stake, link])).to.equal("passed");
+
+      // One campaign with its fee, one switched off without: passes.
+      await a.setCampaignFee(CAMPAIGN, 250, other.address);
+      await a.setCampaign(CAMPAIGN, asArray({ ...CONFIG, enabled: true }));
+      await a.setCampaign(SECOND, asArray(CONFIG));
+      expect(await messageOf([accept, stake, link])).to.equal("passed");
+
+      // The second one switched on: refused through either call, alone or in the batch, and by its id.
+      await a.setCampaignEnabled(SECOND, true);
+      for (const ops of [[accept, stake, link], [stake], [link]]) {
+        const message = await messageOf(ops);
+        expect(message).to.include(`campaign ${SECOND} on ${target} is switched on without a fee setting`);
+        expect(message).to.not.include(CAMPAIGN);
+      }
+      // Taking it off the allowlist passes, and so does a batch that repairs it.
+      expect(await messageOf([unstake])).to.equal("passed");
+      const fee = { target, fn: "setCampaignFee", args: [SECOND, "250", other.address] };
+      expect(await messageOf([accept, fee, stake, link])).to.equal("passed");
+      const off = { target, fn: "setCampaignEnabled", args: [SECOND, "false"] };
+      expect(await messageOf([accept, stake, link, off])).to.equal("passed");
+
+      // The start of the event scan: the record's block for the adapter, else LP_LOG_FROM_BLOCK, else a stop.
+      expect(await messageOf([link], {})).to.match(/No deployment block is recorded for the adapter .* set LP_LOG_FROM_BLOCK/);
+      process.env.LP_LOG_FROM_BLOCK = String(block);
+      try {
+        expect(await messageOf([link], {})).to.include(SECOND);
+      } finally {
+        delete process.env.LP_LOG_FROM_BLOCK;
+      }
+
+      // An adapter from before the fee: its campaign is switched on and it has no fee getter.
+      await a.setCampaignFee(SECOND, 250, other.address);
+      expect(await messageOf([accept, stake, link])).to.equal("passed");
+      const selector = ethers.id("campaignFees(bytes32)").slice(2, 10);
+      const next = (parseInt(selector, 16) + 1).toString(16).padStart(8, "0");
+      const code = await ethers.provider.getCode(target);
+      await ethers.provider.send("hardhat_setCode", [target, code.replace(`63${selector}`, `63${next}`)]);
+      expect(await messageOf([accept, stake, link])).to.include("is switched on without a fee setting");
+
+      // An address that is no adapter has no campaigns: an account, and the zero address that closes the link.
+      const account = { target: vaultAddr, fn: "setStakeOperator", args: [adapter.address, "true"] };
+      const close = { target: escrowAddr, fn: "setAdapter", args: [ethers.ZeroAddress] };
+      expect(await messageOf([account, close], {})).to.equal("passed");
+    });
+
     it("round-trips a batch through the file shape the deploy scripts write", function () {
       const apebond = require("../../scripts/lib/apebond");
       const batch = lpTimelock.buildBatch([

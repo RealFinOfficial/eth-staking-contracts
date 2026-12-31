@@ -422,7 +422,10 @@ Owner tier, and therefore routable: `acceptOwnership` and `transferOwnership` an
 `recoverSurplusAmount` (escrow, where the amount of `recoverSurplusAmount` is in wei, 18 decimals:
 1,000 $ASSET = 1000000000000000000000) and `setCampaign` / `setCampaignEnabled` / `setCampaignFee` / `setCampaignCaller` / `setSoulZapCaller` /
 `setGuardian` / `setValuationWindow` / `acceptOwnership` / `transferOwnership` (adapter; an operation, single or batch, that would leave a
-campaign switched on without a fee setting is refused, read from the chain and from the operation itself). The other two tiers are deliberately NOT here, because
+campaign switched on without a fee setting is refused, read from the chain and from the operation itself, and
+so is one that makes an adapter live, `setStakeOperator(adapter, true)` or `setAdapter(adapter)`, while a campaign of that
+adapter is switched on without one; `LP_LOG_FROM_BLOCK` names the adapter's deployment block when the registry does
+not). The other two tiers are deliberately NOT here, because
 routing them through a delay would defeat the reason they exist: the guardian tier is the three
 pauses (`pauseDeposits`, `pauseRebalance`, `pause`), sent directly by the hot key; the operator
 tier is `setTwapParams` and `rescuePosition` (vault, zapper), `sweep` (zapper), `setSigner`,

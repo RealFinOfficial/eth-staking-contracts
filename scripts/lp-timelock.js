@@ -128,6 +128,13 @@
 // a campaign off always passes. An adapter from before the fee has no such setting, so none of its
 // campaigns can be switched on from here.
 //
+// The same holds for the operation that makes an adapter LIVE: `setStakeOperator(adapter, true)` on the
+// vault and `setAdapter(adapter)` on the escrow. Every campaign the adapter ever set is read (its
+// `CampaignSet` events from its recorded deployment block on, and the record), and one that is switched
+// on without a fee refuses the operation. An adapter with no campaign passes, with a line that says so,
+// and so does an address that is no ApeBond adapter. A return to an adapter from before the fee is
+// therefore refused too while one of its campaigns is switched on.
+//
 // ──────────────────────── environment ────────────────────────
 //
 //   TIMELOCK_ACTION           schedule | execute | schedule-batch | execute-batch |
@@ -144,6 +151,8 @@
 //   TIMELOCK_SALT_TAG         distinguishes two otherwise identical operations (see below);
 //                             applies to a batch too
 //   TIMELOCK_DELAY            schedule / schedule-batch; defaults to `getMinDelay()`
+//   LP_LOG_FROM_BLOCK         the block an adapter was deployed in, for an operation that makes it live
+//                             when deployments.json does not record it
 //   TIMELOCK_ID               cancel / status
 //   TIMELOCK_ADDRESS          overrides the registry lookup for the timelock itself
 //   CANCELLER_ADDRESS         the appointee of offer-canceller, accept-canceller, withdraw-offer
@@ -185,6 +194,7 @@ const fs = require("fs");
 const ethers = require("ethers");
 const { scanLogs } = require("./lib/logs");
 const stakingPoolGuard = require("./lib/staking-pool-guard");
+const { answerOr, readCampaignFeeOnChain } = require("./lib/campaign-fee");
 
 // ──────────────────────── the operations this script can build ────────────────────────
 
@@ -933,47 +943,100 @@ async function refuseStakingPoolUpgrades(pools, chainId, provider, calls) {
 
 const CAMPAIGN_STATE_ABI = [
   "function campaigns(bytes32 campaignId) view returns (bool enabled, int24 downTicks, int24 upTicks, int24 toleranceTicks, uint64 bonusCliffSeconds, uint16 bonusBps, uint256 minBonusAmount)",
-  "function campaignFees(bytes32 campaignId) view returns (uint16 feeBps, address feeReceiver)",
+  "event CampaignSet(bytes32 indexed campaignId, bool enabled, int24 downTicks, int24 upTicks, int24 toleranceTicks, uint64 bonusCliffSeconds, uint16 bonusBps, uint256 minBonusAmount)",
 ];
 const CAMPAIGN_FNS = ["setCampaign", "setCampaignEnabled", "setCampaignFee"];
 
+/** The adapter a call makes live, or null: `setStakeOperator(x, true)` and the escrow's `setAdapter(x)`. */
+function adapterMadeLive(call) {
+  if (call.fn !== "setStakeOperator" && call.fn !== "setAdapter") return null;
+  const args = coerceArgs(call.fn, call.args);
+  if (call.fn === "setStakeOperator" && args[1] !== true) return null;
+  return ethers.getAddress(String(args[0]));
+}
+
 /**
- * Refuses an operation after which a campaign it touches is switched on and has no fee (krumbgf's
- * request of 29 Dec 2026, see the top of the file). The operation is atomic, so only its END state
- * counts. A target without the getter counts as "off" and "no fee" (an adapter from before the fee has
- * no setting); a read that fails for another reason, an endpoint for example, stops the run.
+ * Every campaign id the adapter at `address` ever set: its `CampaignSet` events from its deployment block
+ * on, plus the ids its registry entry names. The block is the registry's (`registry` is the chain's part
+ * of deployments.json, a pending replacement included) or LP_LOG_FROM_BLOCK; without either the run
+ * stops, because an incomplete scan would read as "no campaign". Null for an address that is no ApeBond
+ * adapter (no code, or no `campaigns(id)`): another stake operator, or the zero address.
  */
-async function refuseCampaignsWithoutFee(provider, calls) {
+async function campaignIdsOf(provider, address, registry) {
+  const adapter = new ethers.Contract(address, CAMPAIGN_STATE_ABI, provider);
+  if ((await provider.getCode(address)) === "0x") return null;
+  if ((await answerOr(provider, address, () => adapter.campaigns(ethers.ZeroHash), null)) === null) return null;
+
+  const same = (value) => typeof value === "string" && value.toLowerCase() === address.toLowerCase();
+  const entries = Object.values(registry).filter((entry) => entry && typeof entry === "object");
+  const own = entries.find((entry) => same(entry.address));
+  const pending = entries.find((entry) => same(entry.pendingAdapter));
+  const fromBlock = (own && own.block) || (pending && pending.pendingAdapterBlock) || process.env.LP_LOG_FROM_BLOCK;
+  if (!fromBlock) {
+    throw new Error(
+      `No deployment block is recorded for the adapter ${address}: set LP_LOG_FROM_BLOCK to the block it was ` +
+        `deployed in, so that every campaign it ever set is checked for a fee`
+    );
+  }
+  const topics = [adapter.interface.getEvent("CampaignSet").topicHash];
+  const toBlock = await provider.getBlockNumber();
+  const logs = await scanLogs(provider, { address, topics, fromBlock, toBlock });
+  const recorded = ((own && own.campaigns) || []).map((campaign) => campaign.id);
+  return [...new Set([...logs.map((log) => log.topics[1]), ...recorded].map((id) => id.toLowerCase()))];
+}
+
+/**
+ * Refuses an operation after which a campaign it concerns is switched on and has no fee (krumbgf's
+ * request of 29 Dec 2026, see the top of the file). It concerns the campaigns it configures and, when it
+ * makes an adapter live, every campaign of that adapter. The operation is atomic, so only its END
+ * state counts. An adapter from before the fee has no fee getter, which counts as "no fee"; a read that
+ * fails for another reason, an endpoint for example, stops the run.
+ */
+async function refuseCampaignsWithoutFee(provider, calls, registry = {}) {
   const states = new Map();
+  const stateOf = async (target, id, madeLive) => {
+    const campaignId = String(id).toLowerCase();
+    const key = `${target}:${campaignId}`;
+    if (!states.has(key)) {
+      const adapter = new ethers.Contract(target, CAMPAIGN_STATE_ABI, provider);
+      const current = await answerOr(provider, target, () => adapter.campaigns(campaignId), null);
+      const fee = await readCampaignFeeOnChain(provider, target, campaignId);
+      const enabled = current !== null && current.enabled;
+      states.set(key, { target, campaignId, madeLive, enabled, feeBps: BigInt(fee ? fee.feeBps : 0) });
+    }
+    return states.get(key);
+  };
+
+  for (const call of calls) {
+    const adapter = adapterMadeLive(call);
+    if (adapter === null) continue;
+    const ids = await campaignIdsOf(provider, adapter, registry);
+    if (ids === null) console.log(`\n${adapter} is no ApeBond adapter: no campaign to check for a fee.`);
+    else if (ids.length === 0) {
+      console.log(
+        `\nThe adapter ${adapter} has no campaign, so nothing can be bought through it. Configuring one later ` +
+          `goes through this script too, which asks for its fee then.`
+      );
+    } else for (const id of ids) await stateOf(adapter, id, true);
+  }
   for (const call of calls) {
     if (!CAMPAIGN_FNS.includes(call.fn)) continue;
     const args = coerceArgs(call.fn, call.args);
-    const campaignId = String(args[0]).toLowerCase();
-    const key = `${call.target}:${campaignId}`;
-    if (!states.has(key)) {
-      const adapter = new ethers.Contract(call.target, CAMPAIGN_STATE_ABI, provider);
-      const unanswered = (fallback) => async (error) => {
-        // The target has code and the call reverted or returned nothing: the getter is not there.
-        // Hardhat's provider reports a revert by its message only.
-        const reverted = ["CALL_EXCEPTION", "BAD_DATA"].includes(error.code) || /revert/i.test(error.message);
-        if (reverted && (await provider.getCode(call.target)) !== "0x") return fallback;
-        throw error;
-      };
-      const enabled = await adapter.campaigns(campaignId).then((c) => c.enabled, unanswered(false));
-      const feeBps = await adapter.campaignFees(campaignId).then((f) => f.feeBps, unanswered(0n));
-      states.set(key, { target: call.target, campaignId, enabled, feeBps });
-    }
-    const state = states.get(key);
+    const state = await stateOf(call.target, args[0], false);
     if (call.fn === "setCampaign") state.enabled = args[1][0];
     else if (call.fn === "setCampaignEnabled") state.enabled = args[1];
     else state.feeBps = args[1];
   }
-  for (const { target, campaignId, enabled, feeBps } of states.values()) {
+  for (const { target, campaignId, madeLive, enabled, feeBps } of states.values()) {
     if (!enabled || feeBps > 0n) continue;
     throw new Error(
-      `Refused: campaign ${campaignId} on ${target} would be switched on without a fee setting, and a position ` +
-        `could then get its bonus with no fee for ApeBond. Put setCampaignFee(${campaignId}, <basis points>, ` +
-        `<receiver>) into the same batch, or execute it first.`
+      `Refused: campaign ${campaignId} on ${target} ` +
+        (madeLive
+          ? `is switched on without a fee setting, and this operation makes that adapter live: a position could `
+          : `would be switched on without a fee setting, and a position could `) +
+        `then get its bonus with no fee for ApeBond. Put setCampaignFee(${campaignId}, <basis points>, ` +
+        `<receiver>) into the same batch, or execute it first. An adapter from before the fee has no such ` +
+        `function: replace it.`
     );
   }
 }
@@ -1128,7 +1191,7 @@ async function main() {
     await refusePermanentRevocations(timelock, batch.calls);
     await refuseStakingPoolUpgrades(pools, chainId, hre.ethers.provider, batch.calls);
     refuseUnsafeTransfers(pools, chainId, batch.calls);
-    await refuseCampaignsWithoutFee(hre.ethers.provider, batch.calls);
+    await refuseCampaignsWithoutFee(hre.ethers.provider, batch.calls, pools.readRegistry()[String(chainId)]);
 
     console.log(
       `\nBatch of ${batch.calls.length} call(s)` + (batch.tag ? ` [tag ${batch.tag}]` : "")
@@ -1210,7 +1273,7 @@ async function main() {
   await refusePermanentRevocations(timelock, [op]);
   await refuseStakingPoolUpgrades(pools, chainId, hre.ethers.provider, [op]);
   refuseUnsafeTransfers(pools, chainId, [op]);
-  await refuseCampaignsWithoutFee(hre.ethers.provider, [op]);
+  await refuseCampaignsWithoutFee(hre.ethers.provider, [op], pools.readRegistry()[String(chainId)]);
 
   const signer = await pools.getSigner();
   const context = { pools, timelock, timelockAddress, chainId, minDelay, signer };
