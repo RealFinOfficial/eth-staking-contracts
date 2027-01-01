@@ -605,12 +605,12 @@
       "bonusToken": "0x8972F308997a18152283a4b65e8FE026d8cB7724",
       "vault": "0x7298e80151bD757d3C8637EDf79304dd61fF8769",
       "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160",
-      "adapter": "0xDA08Db160e5E0fF844CFDE5a5A89C221eA3ae50A"
+      "adapter": "0xE61212886a9811A2311DA9ccC1fDcFd21c1d0AbA"
     },
     "ApeBondPositionAdapter": {
-      "address": "0xDA08Db160e5E0fF844CFDE5a5A89C221eA3ae50A",
-      "deployTx": "0x34e905e137b510ecb0fb5112d4731207938978e58ce5c62d87910228b405e954",
-      "block": 61958309,
+      "address": "0xE61212886a9811A2311DA9ccC1fDcFd21c1d0AbA",
+      "deployTx": "0x4d0c4131a6f9410fa81d43c5e5381cd9f631b81327c3af0cd4eec0f0c0c7bf94",
+      "block": 63703109,
       "vault": "0x7298e80151bD757d3C8637EDf79304dd61fF8769",
       "escrow": "0x3016e30b49CaDb077122765f43b89AB3Ed53653D",
       "positionManager": "0xD7144710B6152526FB33699B166B5917a73f67FE",
@@ -639,6 +639,8 @@
           "bonusCliffSeconds": "300",
           "bonusBps": 1000,
           "minBonusAmount": "1000000000000000000",
+          "feeBps": 250,
+          "feeReceiver": "0x3f5bEDD3BAEf93AA4F8aA1891967A8027b82b7F5",
           "callers": [
             "0x6B9B8255CEa3B493d68EBE61902E3fA130949F21",
             "0xD18469Ef8E5630263dC36AAe7CE502700cBa06d4"
@@ -646,7 +648,8 @@
         }
       ],
       "owner": "0x5A6c138Ba22829Ef001e4d02a1b21B0630DF1160",
-      "pendingOwner": "0x0000000000000000000000000000000000000000"
+      "pendingOwner": "0x0000000000000000000000000000000000000000",
+      "previousAdapter": "0xDA08Db160e5E0fF844CFDE5a5A89C221eA3ae50A"
     },
     "WeightedStakingPoolV3Retired20261201": {
       "address": "0x4981af285dbEe4b6740E408d372B3Bb2D0249D4A",
